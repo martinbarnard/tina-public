@@ -386,8 +386,9 @@ class ReviewRegressions(AdhocCase):
         line = 'x = "' + 'ab12' * 65536 + '"\n'          # 256 KB, one line
         words = ('alpha beta_gamma delta ' * 12000) + '\n'
         t0 = time.perf_counter()
-        tina._mask_secrets(line, 'python')
-        tina._mask_secrets(words, None)
+        for mode in ('code', 'shell', 'data'):
+            tina._mask_secrets(line, mode)
+            tina._mask_secrets(words, mode)
         self.assertLess(time.perf_counter() - t0, 2.0)
 
     def test_29_m2_never_successful_scripts_are_not_candidates(self):
@@ -555,6 +556,26 @@ class SecondReview(AdhocCase):
         self.assertIn('PASSWORD=[REDACTED]; ./run.sh', stored)
         self.assertNotIn('abcd1234', stored)
 
+    def test_41d_the_program_decides_and_data_values_are_whole(self):
+        # a shell shebang outranks a .py name: still masked
+        s = tina.save_adhoc_script(self.script('x.py', '#!/bin/bash\nGH_TOKEN=abcd1234efgh\n'),
+                                   'bash named .py')
+        self.assertNotIn('abcd1234efgh', Path(s.path).read_text())
+        # data files: the whole value, separators and all
+        for name in ('.env', 'c.ini', 'd.netrc'):
+            d = tina.save_adhoc_script(self.script(name, 'PASSWORD=abcd;efgh|ijkl&mnop\n'),
+                                       f'data {name}')
+            stored = Path(d.path).read_text()
+            for part in ('abcd', 'efgh', 'ijkl', 'mnop'):
+                self.assertNotIn(part, stored, name)
+        # shell without a space after ';' is not a separator: masked whole
+        sh = tina.save_adhoc_script(self.script('e.sh', 'PASSWORD=abcd;efgh\n'), 'shell no space')
+        self.assertNotIn('efgh', Path(sh.path).read_text())
+        # an explicit interpreter outranks the file's own shebang
+        r = tina.invoke_adhoc_script(self.script('f', '#!/bin/sh\nprint("hi")\nf(token=token,)\n'),
+                                     'python despite sh shebang', interpreter=PY)
+        self.assertIn('token=token,', Path(r.script.path).read_text())
+
     def test_42_N2_a_strong_script_beats_a_weak_function(self):
         s = tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'nginx to json',
                                    keywords='nginx,log,parse,json')
@@ -575,8 +596,10 @@ class SecondReview(AdhocCase):
     def test_43_N3_kebab_chains_mask_in_linear_time(self):
         import time
         t0 = time.perf_counter()
-        tina._mask_secrets('a-' * 32768 + '\n', True)     # 64 KB of a-a-a-…
-        tina._mask_secrets('x_' * 32768 + '\n', False)
+        for mode in ('code', 'shell', 'data'):
+            tina._mask_secrets('a-' * 32768 + '\n', mode)     # 64 KB of a-a-a-…
+            tina._mask_secrets('x_' * 32768 + '\n', mode)
+            tina._mask_secrets('TOKEN=' + 'a;' * 32768 + '\n', mode)
         self.assertLess(time.perf_counter() - t0, 2.0)
 
     def test_44_N4_a_literal_redacted_is_not_a_masked_secret(self):

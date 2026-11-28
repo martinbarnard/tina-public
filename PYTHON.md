@@ -184,13 +184,18 @@ migration.
   - quoted literals given to a name whose *last* part is a secret word
     (`GITHUB_TOKEN`, `db_pass`, `client_secret`, `MYSQL_PWD`,
     `os.environ['X_TOKEN'] = '…'`);
-  - bare values (`export X_TOKEN=…`, `X_TOKEN=… ./run.sh`, `token: …`)
-    in everything except code. Code means a known programming-language
-    interpreter (shebang or `--interpreter`: python, `uv run --script`,
-    pypy, node, ruby, …) or extension (`.py`, `.js`, `.rb`, …); there
-    `token=token,` is a keyword argument. Data files (`.env`, YAML,
-    config, `.txt`, `.json`, `.netrc`) and anything unrecognised (dash,
-    ksh, fish, no extension) are masked: deny-by-default;
+  - bare values (`export X_TOKEN=…`, `X_TOKEN=… ./run.sh`, `token: …`),
+    read according to what runs the file. The program decides (shebang,
+    or `--interpreter`), not the file name; the extension counts only when
+    nothing names the program:
+    - **data** (`.env`, YAML, config, `.txt`, `.json`, `.netrc`, and
+      anything unrecognised): the whole value is masked, separators and all;
+    - **shell** (bash, sh, dash, ksh, fish, …): masked up to a real command
+      separator (whitespace, `; `, `&&`, `||`, `| `), so
+      `PASSWORD=x; ./run.sh` keeps its second command;
+    - **code** (python, `uv run --script`, pypy, node, ruby, …, or `.py`,
+      `.js`, `.rb` with no shebang): left alone, because `token=token,`
+      is a keyword argument. Deny-by-default: unknown means data;
   - `Authorization: Bearer …`, URL passwords, PEM and PGP private keys.
 
   Names that merely contain a secret word are left alone (`TOKEN_URL`,

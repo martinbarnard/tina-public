@@ -1528,16 +1528,35 @@ _CODE_SUFFIXES = frozenset({'.py', '.pyw', '.js', '.mjs', '.cjs', '.ts', '.mts',
                             '.tcl', '.awk'})
 
 
-def _plain_format(path: Path, language: str) -> bool:
-    """Private. False only for code, where `NAME=value` lines are not data:
-    a known programming-language interpreter (shebang) or extension. Data
-    formats (.env, YAML, config, .netrc, …) are always plain; everything
-    unrecognised (dash, ksh, fish, busybox, unknown) is plain too."""
-    if path.name.startswith('.env') or path.suffix.lower() in _PLAIN_SUFFIXES:
-        return True
-    if language.lower() in _CODE_INTERPRETERS or path.suffix.lower() in _CODE_SUFFIXES:
-        return False
-    return True
+_SHELL_NAMES = frozenset({'bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'yash', 'fish',
+                          'busybox', 'csh', 'tcsh'})
+_SHELL_SUFFIXES = frozenset({'.sh', '.bash', '.zsh', '.ksh', '.fish', '.csh'})
+
+
+def _text_mode(path: Path, text: str, language: str, named: bool = False) -> str:
+    """Private. How bare `NAME=value` lines are read, for masking:
+
+    - 'data'  (.env, YAML, config, .txt, .netrc, and anything unrecognised):
+      every such value is a value; mask the whole non-blank run.
+    - 'shell' (a shell runs it): mask up to a command separator.
+    - 'code'  (a programming language runs it): `token=token,` is a keyword
+      argument; bare values are left alone.
+
+    The program that runs the file decides (its shebang, or an explicit
+    interpreter when `named`), not its file name; the extension is used only
+    when nothing names the program. Deny-by-default: unknown means 'data'.
+    """
+    suffix = path.suffix.lower()
+    if path.name.startswith('.env') or suffix in _PLAIN_SUFFIXES:
+        return 'data'
+    if named or _shebang_cmd(text):
+        lang = language.lower()
+        if lang in _SHELL_NAMES:
+            return 'shell'
+        return 'code' if lang in _CODE_INTERPRETERS else 'data'
+    if suffix in _SHELL_SUFFIXES:
+        return 'shell'
+    return 'code' if suffix in _CODE_SUFFIXES else 'data'
 
 
 _NOT_SECRETS = frozenset({'true', 'false', 'null', 'none', 'nil', 'yes', 'no', 'on', 'off',
@@ -1557,36 +1576,42 @@ def _keep_or_mask(m, value_group: int, build):
     return m.group(0) if _is_reference(m.group(value_group)) else build(m)
 
 
-# (pattern, replacement, plain_only). plain_only patterns apply only to plain
-# formats (shell, .env, YAML, ini/conf, prose), never to code, where
-# `token=token,` is a keyword argument, not an assignment.
+# (pattern, replacement, scope). scope 'all' always applies; 'shell' and
+# 'data' only in that _text_mode, never in code, where `token=token,` is a
+# keyword argument, not an assignment.
 _CONTENT_SECRET_PATTERNS = (
     # PEM / PGP private keys: keep the armour lines, drop the body.
     (re.compile(r'(-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----)(.*?)(-----END \2-----)',
                 re.DOTALL),
-     lambda m: f'{m.group(1)}\n{_REDACTED}\n{m.group(4)}', False),
+     lambda m: f'{m.group(1)}\n{_REDACTED}\n{m.group(4)}', 'all'),
     # Well-known token formats, wherever they appear.
-    (_TOKEN_FORMATS, lambda m: _REDACTED, False),
+    (_TOKEN_FORMATS, lambda m: _REDACTED, 'all'),
     # A secret-named name given a quoted literal: API_KEY = "x", "token": 'x',
     # os.environ['GITHUB_TOKEN'] = 'x'.
     (re.compile(r'(?i)(' + _SECRET_NAME + r'["\']?\]?\s*[:=]\s*)(["\'])([^"\'\n]{4,})\2'),
      lambda m: _keep_or_mask(m, 3, lambda m: f'{m.group(1)}{m.group(2)}{_REDACTED}{m.group(2)}'),
-     False),
-    # Shell / .env / YAML bare value: export GITHUB_TOKEN=abc, token: abc
+     'all'),
+    # Data (.env, YAML, config): the whole non-blank value. token: abc, X_KEY=a;b
     (re.compile(r'(?im)^(\s*(?:export\s+)?' + _SECRET_NAME + r'\s*[=:][ \t]*)'
-                r'([^\s"\'#()\[\]{}`;&|]{4,})(?=[\s#;&|]|$)'),
-     lambda m: _keep_or_mask(m, 2, lambda m: f'{m.group(1)}{_REDACTED}'), True),
+                r'([^\s"\']{4,})(?=\s|$)'),
+     lambda m: _keep_or_mask(m, 2, lambda m: f'{m.group(1)}{_REDACTED}'), 'data'),
+    # Shell: up to a real command separator (whitespace, `; `, &&, ||, `| `),
+    # so `PASSWORD=x; ./run.sh` keeps its second command, while `X=a;b` (no
+    # space) is masked whole. Calls like $(…) or get_token() are not values.
+    (re.compile(r'(?im)^(\s*(?:export\s+)?' + _SECRET_NAME + r'\s*=[ \t]*)'
+                r'([^\s"\'#()\[\]{}`]{4,}?)(?=\s|#|$|;\s|;$|&&|\|\||\|\s)'),
+     lambda m: _keep_or_mask(m, 2, lambda m: f'{m.group(1)}{_REDACTED}'), 'shell'),
     # A literal credential after an auth scheme: "Authorization: Bearer abc…"
     (re.compile(r'(?i)\b((?:proxy-)?authorization\s*:\s*(?:bearer|basic|token)\s+)'
                 r'([A-Za-z0-9._~+/-]{8,}=*)'),
-     lambda m: f'{m.group(1)}{_REDACTED}', False),
+     lambda m: f'{m.group(1)}{_REDACTED}', 'all'),
     (re.compile(r'(?i)\b(bearer\s+)([A-Za-z0-9._~+/-]{16,}=*)'),
-     lambda m: f'{m.group(1)}{_REDACTED}', False),
+     lambda m: f'{m.group(1)}{_REDACTED}', 'all'),
     # A password in URL userinfo: https://user:pass@host. The scheme is
     # bounded so long lines cannot backtrack quadratically.
     (_URL_PASSWORD,
      lambda m: m.group(0) if m.group(3).startswith('$') or '{' in m.group(3)
-     else f'{m.group(1)}{m.group(2)}:{_REDACTED}@', False),
+     else f'{m.group(1)}{m.group(2)}:{_REDACTED}@', 'all'),
 )
 
 _EXT_LANG = {'.py': 'python', '.sh': 'bash', '.bash': 'bash', '.zsh': 'zsh', '.js': 'node',
@@ -1769,16 +1794,18 @@ def _adhoc_db(write: bool = True, timeout: float | None = None):
         conn.close()
 
 
-def _mask_secrets(text: str, plain: bool = True) -> tuple[str, int]:
+def _mask_secrets(text: str, mode: str = 'data') -> tuple[str, int]:
     """Private. Mask secret-shaped values in text. Returns (text, n masked).
 
     Idempotent: masking an already-masked text changes nothing, so a stored
-    copy keeps its hash. `plain` (see _plain_format) enables the bare-value
-    pattern for shell/.env/YAML; pass False for code.
+    copy keeps its hash. `mode` is 'data' (default: intents, keywords, data
+    files), 'shell' or 'code'; see _text_mode.
     """
+    if mode not in ('data', 'shell', 'code'):
+        raise ValueError(f'unknown masking mode {mode!r}')
     count = 0
-    for pattern, repl, plain_only in _CONTENT_SECRET_PATTERNS:
-        if plain_only and not plain:
+    for pattern, repl, scope in _CONTENT_SECRET_PATTERNS:
+        if scope != 'all' and scope != mode:
             continue
 
         def sub(m, repl=repl):
@@ -2056,14 +2083,15 @@ def _prepare_script(source: Path, text: str,
                     interpreter: str | Sequence[str] | None = None) -> tuple:
     """Private. Mask and content-address a script: (language, data, hash, n).
     Done BEFORE the write transaction, so slow masking never holds the lock.
-    An explicit interpreter names the language when the file itself cannot."""
+    An explicit interpreter names the language, overriding shebang and name."""
     import hashlib
     import shlex
     language = _language(source, text)
-    if language == 'unknown' and interpreter:
+    if interpreter:   # what actually runs it is authoritative
         first = shlex.split(interpreter)[0] if isinstance(interpreter, str) else list(interpreter)[0]
         language = re.sub(r'[\d.]+$', '', os.path.basename(first)) or 'unknown'
-    masked_text, n_masked = _mask_secrets(text, _plain_format(source, language))
+    masked_text, n_masked = _mask_secrets(text, _text_mode(source, text, language,
+                                                           named=bool(interpreter)))
     data = masked_text.encode('utf-8', 'surrogateescape')
     return language, data, hashlib.sha256(data).hexdigest(), n_masked
 
