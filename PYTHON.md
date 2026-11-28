@@ -185,17 +185,20 @@ migration.
     (`GITHUB_TOKEN`, `db_pass`, `client_secret`, `MYSQL_PWD`,
     `os.environ['X_TOKEN'] = '…'`);
   - bare values (`export X_TOKEN=…`, `X_TOKEN=… ./run.sh`, `token: …`),
-    read according to what runs the file. The program decides (shebang,
-    or `--interpreter`), not the file name; the extension counts only when
-    nothing names the program:
+    read according to what runs the file: its shebang, else its extension.
+    `--interpreter` can only make masking stricter, never weaker, and
+    launchers (`uv`, `env`, `sudo`, …) name no language, so a `uv run
+    --script` file counts as code only if its extension is a code one:
     - **data** (`.env`, YAML, config, `.txt`, `.json`, `.netrc`, and
       anything unrecognised): the whole value is masked, separators and all;
-    - **shell** (bash, sh, dash, ksh, fish, …): masked up to a real command
-      separator (whitespace, `; `, `&&`, `||`, `| `), so
-      `PASSWORD=x; ./run.sh` keeps its second command;
-    - **code** (python, `uv run --script`, pypy, node, ruby, …, or `.py`,
-      `.js`, `.rb` with no shebang): left alone, because `token=token,`
-      is a keyword argument. Deny-by-default: unknown means data;
+    - **shell** (bash, sh, dash, ksh, fish, …): `NAME=` values up to a real
+      command separator (whitespace, `; `, `&&`, `||`, `| `), so
+      `PASSWORD=x; ./run.sh` keeps its second command, plus `name: value`
+      lines such as heredoc YAML;
+    - **code** (python, pypy, node, ruby, …, or `.py`, `.js`, `.rb`): left
+      alone, because `token=token,` is a keyword argument.
+      Deny-by-default: unknown means data, so an extensionless file run
+      with `--interpreter python3` is over-masked (the safe direction);
   - `Authorization: Bearer …`, URL passwords, PEM and PGP private keys.
 
   Names that merely contain a secret word are left alone (`TOKEN_URL`,

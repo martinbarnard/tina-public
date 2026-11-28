@@ -1517,7 +1517,7 @@ _PLAIN_SUFFIXES = frozenset({'.env', '.yaml', '.yml', '.ini', '.conf', '.cfg', '
 # Interpreters and extensions of programming languages, where `token=token,`
 # is code. Deny-by-default: anything NOT recognised here is treated as plain
 # (more masking), so an unknown shell or data format can never leak.
-_CODE_INTERPRETERS = frozenset({'python', 'pypy', 'uv', 'uvx', 'node', 'deno', 'bun', 'ts-node',
+_CODE_INTERPRETERS = frozenset({'python', 'pypy', 'node', 'deno', 'bun', 'ts-node',
                                 'tsx', 'ruby', 'perl', 'php', 'lua', 'luajit', 'pwsh',
                                 'powershell', 'rscript', 'julia', 'java', 'kotlin', 'swift', 'go',
                                 'groovy', 'scala', 'elixir', 'erl', 'escript', 'tclsh', 'awk',
@@ -1533,30 +1533,50 @@ _SHELL_NAMES = frozenset({'bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'ya
 _SHELL_SUFFIXES = frozenset({'.sh', '.bash', '.zsh', '.ksh', '.fish', '.csh'})
 
 
-def _text_mode(path: Path, text: str, language: str, named: bool = False) -> str:
-    """Private. How bare `NAME=value` lines are read, for masking:
+# Launchers run something else; they never name the language themselves.
+_LAUNCHERS = frozenset({'uv', 'uvx', 'env', 'sudo', 'doas', 'nice', 'nohup', 'time', 'timeout',
+                        'exec', 'command', 'xargs', 'npx', 'pipx', 'poetry', 'pipenv'})
+_STRICTNESS = {'code': 0, 'shell': 1, 'data': 2}
+
+
+def _program_mode(program: str, suffix: str) -> str:
+    """Private. Masking mode implied by the program that runs a file."""
+    name = program.lower()
+    if name in _LAUNCHERS:   # e.g. `uv run --script x.py`: trust only a code extension
+        return 'code' if suffix in _CODE_SUFFIXES else 'data'
+    if name in _SHELL_NAMES:
+        return 'shell'
+    return 'code' if name in _CODE_INTERPRETERS else 'data'
+
+
+def _text_mode(path: Path, text: str, language: str, interpreter: str | None = None) -> str:
+    """Private. How bare `NAME=value` / `name: value` lines are read, for masking:
 
     - 'data'  (.env, YAML, config, .txt, .netrc, and anything unrecognised):
       every such value is a value; mask the whole non-blank run.
-    - 'shell' (a shell runs it): mask up to a command separator.
+    - 'shell' (a shell runs it): `NAME=` values up to a command separator,
+      plus `name: value` lines (heredocs).
     - 'code'  (a programming language runs it): `token=token,` is a keyword
       argument; bare values are left alone.
 
-    The program that runs the file decides (its shebang, or an explicit
-    interpreter when `named`), not its file name; the extension is used only
-    when nothing names the program. Deny-by-default: unknown means 'data'.
+    The file decides first: its shebang (the program that runs it), else its
+    extension. An explicit `interpreter` can only make masking STRICTER,
+    never weaker. Deny-by-default: unknown means 'data'.
     """
     suffix = path.suffix.lower()
     if path.name.startswith('.env') or suffix in _PLAIN_SUFFIXES:
-        return 'data'
-    if named or _shebang_cmd(text):
-        lang = language.lower()
-        if lang in _SHELL_NAMES:
-            return 'shell'
-        return 'code' if lang in _CODE_INTERPRETERS else 'data'
-    if suffix in _SHELL_SUFFIXES:
-        return 'shell'
-    return 'code' if suffix in _CODE_SUFFIXES else 'data'
+        mode = 'data'
+    elif _shebang_cmd(text):
+        mode = _program_mode(language, suffix)
+    elif suffix in _SHELL_SUFFIXES:
+        mode = 'shell'
+    else:
+        mode = 'code' if suffix in _CODE_SUFFIXES else 'data'
+    if interpreter:
+        other = _program_mode(interpreter, suffix)
+        if _STRICTNESS[other] > _STRICTNESS[mode]:
+            mode = other
+    return mode
 
 
 _NOT_SECRETS = frozenset({'true', 'false', 'null', 'none', 'nil', 'yes', 'no', 'on', 'off',
@@ -1600,6 +1620,9 @@ _CONTENT_SECRET_PATTERNS = (
     # space) is masked whole. Calls like $(…) or get_token() are not values.
     (re.compile(r'(?im)^(\s*(?:export\s+)?' + _SECRET_NAME + r'\s*=[ \t]*)'
                 r'([^\s"\'#()\[\]{}`]{4,}?)(?=\s|#|$|;\s|;$|&&|\|\||\|\s)'),
+     lambda m: _keep_or_mask(m, 2, lambda m: f'{m.group(1)}{_REDACTED}'), 'shell'),
+    # Shell: `name: value` lines too (a YAML or .env heredoc inside a script).
+    (re.compile(r'(?im)^(\s*' + _SECRET_NAME + r'\s*:[ \t]*)([^\s"\']{4,})(?=\s|$)'),
      lambda m: _keep_or_mask(m, 2, lambda m: f'{m.group(1)}{_REDACTED}'), 'shell'),
     # A literal credential after an auth scheme: "Authorization: Bearer abc…"
     (re.compile(r'(?i)\b((?:proxy-)?authorization\s*:\s*(?:bearer|basic|token)\s+)'
@@ -2083,15 +2106,15 @@ def _prepare_script(source: Path, text: str,
                     interpreter: str | Sequence[str] | None = None) -> tuple:
     """Private. Mask and content-address a script: (language, data, hash, n).
     Done BEFORE the write transaction, so slow masking never holds the lock.
-    An explicit interpreter names the language, overriding shebang and name."""
+    An explicit interpreter can only make masking stricter."""
     import hashlib
     import shlex
     language = _language(source, text)
-    if interpreter:   # what actually runs it is authoritative
+    program = None
+    if interpreter:   # may only tighten masking (see _text_mode)
         first = shlex.split(interpreter)[0] if isinstance(interpreter, str) else list(interpreter)[0]
-        language = re.sub(r'[\d.]+$', '', os.path.basename(first)) or 'unknown'
-    masked_text, n_masked = _mask_secrets(text, _text_mode(source, text, language,
-                                                           named=bool(interpreter)))
+        program = re.sub(r'[\d.]+$', '', os.path.basename(first)) or 'unknown'
+    masked_text, n_masked = _mask_secrets(text, _text_mode(source, text, language, program))
     data = masked_text.encode('utf-8', 'surrogateescape')
     return language, data, hashlib.sha256(data).hexdigest(), n_masked
 

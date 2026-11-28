@@ -544,10 +544,12 @@ class SecondReview(AdhocCase):
             self.assertNotIn('abcd1234efgh', Path(s.path).read_text(), name)
 
     def test_41c_third_review_minors(self):
-        # an explicit interpreter makes an extensionless file code
-        p = self.script('myscript', 'f(\n    token=token,\n)\nprint("ok")\n')
+        # an explicit interpreter never relaxes masking: an extensionless
+        # file stays 'data' (over-masked, the safe direction), and still runs
+        p = self.script('myscript', 'value = 5\ntoken=value\nprint("ok")\n')
         r = tina.invoke_adhoc_script(p, 'no ext', interpreter=PY)
-        self.assertIn('token=token,', Path(r.script.path).read_text())
+        self.assertIn('ok', r.process.stdout)
+        self.assertIn('token=[REDACTED]', Path(r.script.path).read_text())
         # shell separators survive masking; long names are still names
         s = tina.save_adhoc_script(self.script('a.sh', 'PASSWORD=secret123; ./run.sh\n'
                                                'MY_APP_PROD_EU_WEST_DB_ADMIN_PASSWORD="abcd1234"\n'),
@@ -571,10 +573,20 @@ class SecondReview(AdhocCase):
         # shell without a space after ';' is not a separator: masked whole
         sh = tina.save_adhoc_script(self.script('e.sh', 'PASSWORD=abcd;efgh\n'), 'shell no space')
         self.assertNotIn('efgh', Path(sh.path).read_text())
-        # an explicit interpreter outranks the file's own shebang
-        r = tina.invoke_adhoc_script(self.script('f', '#!/bin/sh\nprint("hi")\nf(token=token,)\n'),
+        # an explicit interpreter cannot downgrade a shell file to code
+        r = tina.invoke_adhoc_script(self.script('f', '#!/bin/sh\nGH_TOKEN=abcd1234efgh\n'),
                                      'python despite sh shebang', interpreter=PY)
-        self.assertIn('token=token,', Path(r.script.path).read_text())
+        self.assertNotIn('abcd1234efgh', Path(r.script.path).read_text())
+        # ...but a stricter interpreter tightens a code file
+        r2 = tina.save_adhoc_script(self.script('g.py', 'X=1\n'), 'g')   # baseline: code
+        self.assertEqual(tina._text_mode(Path('g.py'), 'X=1\n', 'python', 'bash'), 'shell')
+        # a launcher names no language: uv on a .py file is code, on a bare file data
+        self.assertEqual(tina._text_mode(Path('h.py'), '', 'python', 'uv'), 'code')
+        self.assertEqual(tina._text_mode(Path('h'), '', 'unknown', 'uv'), 'data')
+        # shell scripts mask `name: value` heredoc lines too
+        hd = tina.save_adhoc_script(self.script('k.sh', 'cat <<EOF\ntoken: abcd1234efgh\nEOF\n'),
+                                    'heredoc')
+        self.assertNotIn('abcd1234efgh', Path(hd.path).read_text())
 
     def test_42_N2_a_strong_script_beats_a_weak_function(self):
         s = tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'nginx to json',
