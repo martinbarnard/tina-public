@@ -130,8 +130,10 @@ tina adhoc supersede 3f9a1c2b7d10 tina.convert_gpx  # it graduated, or was repla
 a graduated capability or installed skill first, then `tina adhoc find`,
 and only then a new script. `find` enforces the first step itself:
 
-1. **TINA functions and installed skills** (`~/.claude/skills/*/SKILL.md`)
-   that match most of the query come first, up to 3, marked "use this".
+1. **TINA functions and installed skills** (`~/.claude/skills/*/SKILL.md`;
+   plugin skills are not indexed) that match 60%+ of the query's words, up
+   to 3, marked "consider". Each goes ahead of every script it matches at
+   least as well as, so a strong script still beats a loose function match.
 2. **Stored scripts**, ranked keyword-first: query terms are matched against
    each script's keywords with light stemming and prefix matching
    (`renaming` meets `rename`), ranked by hits. SQLite FTS5 (bm25, Porter
@@ -169,9 +171,10 @@ migration.
   store is written afterwards, in one transaction. A locked, read-only or
   broken store comes back as `capture_error` next to the real result.
   Writers take the lock up front (`BEGIN IMMEDIATE`), so parallel runs of
-  the same new script are all recorded. The lock wait is
-  `$TINA_DB_TIMEOUT` seconds (default 10). `find`, `show` and `candidates`
-  open the store read-only.
+  the same new script are all recorded; masking and hashing happen before
+  the lock is taken. The lock wait is `$TINA_DB_TIMEOUT` seconds (default
+  10); the lookup before a run by hash waits at most 0.25 s. `find`, `show`
+  and `candidates` open the store read-only.
 - **Secrets.** Secret-shaped values are masked in the stored copy, the
   intent and the recorded arguments (and, through the same patterns, in
   every `invoke_process` log line):
@@ -181,15 +184,19 @@ migration.
   - quoted literals given to a name whose *last* part is a secret word
     (`GITHUB_TOKEN`, `db_pass`, `client_secret`, `MYSQL_PWD`,
     `os.environ['X_TOKEN'] = '…'`);
-  - in shell, `.env` and YAML files only: bare values (`export
-    X_TOKEN=…`, `token: …`);
+  - in plain formats only (shell scripts, `.env`, YAML, ini/conf/toml):
+    bare values (`export X_TOKEN=…`, `X_TOKEN=… ./run.sh`, `token: …`).
+    Anything run by another interpreter is code, including `uv run
+    --script` and `pypy3` shebangs;
   - `Authorization: Bearer …`, URL passwords, PEM and PGP private keys.
 
   Names that merely contain a secret word are left alone (`TOKEN_URL`,
   `MAX_TOKENS`, `tokenizer_name`, `CREDENTIALS_FILE`), as are references and
-  templates (`$VAR`, `${VAR}`, `{token}`, URLs) and Python keyword arguments
-  (`token=token,`). A stored copy that had a secret masked warns when it is
-  run by hash. This is defence in depth: keep secrets out of scripts.
+  templates (`$VAR`, `${VAR}`, `{token}`, URLs), config literals (`true`,
+  `null`, `none`, …) and Python keyword arguments (`token=token,`). The
+  cost of that: a literal secret that starts with `$` is not masked. A
+  stored copy that had a secret masked warns when it is run by hash. This is
+  defence in depth: keep secrets out of scripts.
 - **Candidates.** A script qualifies when it was used (saved, or run
   successfully) in 2+ distinct named sessions, or 3+ times in all.
   Near-duplicates count together: scripts whose keyword sets largely agree

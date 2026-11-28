@@ -1509,16 +1509,35 @@ _MAX_TOOL_HITS = 3    # TINA functions / skills shown above scripts in find
 # A name is secret-shaped when its LAST component is a secret word:
 # GITHUB_TOKEN, db_pass, x-api-key, client_secret — not TOKEN_URL,
 # MAX_TOKENS, tokenizer_name or CREDENTIALS_FILE.
-_SECRET_NAME = (r'(?:[A-Za-z0-9]+[_-])*(?:token|secret|password|passwd|passphrase|pwd|pass'
+_SECRET_NAME = (r'(?<![A-Za-z0-9_-])(?:[A-Za-z0-9]+[_-]){0,6}(?:token|secret|password|passwd|passphrase|pwd|pass'
                 r'|api[_-]?key|credentials?|auth|authorization|(?:secret|private|access)[_-]?key)'
                 r'(?![A-Za-z0-9_])')
-_CODE_LANGS = frozenset({'python', 'node', 'ruby', 'perl', 'php', 'lua', 'pwsh'})
+_SHELL_LANGS = frozenset({'bash', 'sh', 'zsh'})
+_PLAIN_SUFFIXES = frozenset({'.env', '.yaml', '.yml', '.ini', '.conf', '.cfg', '.properties',
+                             '.toml'})
+
+
+def _plain_format(path: Path, language: str) -> bool:
+    """Private. True for files where `NAME=value` / `name: value` lines are
+    data (shell, .env, YAML, config), not code. Anything run by another
+    interpreter (python, uv, pypy, node, …) is code."""
+    if language in _SHELL_LANGS:
+        return True
+    if path.name.startswith('.env') or path.suffix.lower() in _PLAIN_SUFFIXES:
+        return True
+    return language == 'unknown' and not path.suffix
+
+
+_NOT_SECRETS = frozenset({'true', 'false', 'null', 'none', 'nil', 'yes', 'no', 'on', 'off',
+                          'required', 'optional', 'changeme', '~'})
 
 
 def _is_reference(value: str) -> bool:
     """Private. A value that names a secret rather than holding one: $VAR,
-    ${VAR}, a {template}, or a URL."""
+    ${VAR}, a {template}, a URL, or a YAML/config literal (true, null, …).
+    (A literal secret that starts with '$' is therefore kept: accepted cost.)"""
     return (value.startswith('$') or '${' in value or '://' in value
+            or value.strip().lower() in _NOT_SECRETS
             or re.search(r'\{[^{}]*\}', value) is not None)
 
 
@@ -1526,8 +1545,9 @@ def _keep_or_mask(m, value_group: int, build):
     return m.group(0) if _is_reference(m.group(value_group)) else build(m)
 
 
-# (pattern, replacement, plain_only). plain_only patterns are skipped for code
-# languages, where `token=token,` is a keyword argument, not an assignment.
+# (pattern, replacement, plain_only). plain_only patterns apply only to plain
+# formats (shell, .env, YAML, ini/conf, prose), never to code, where
+# `token=token,` is a keyword argument, not an assignment.
 _CONTENT_SECRET_PATTERNS = (
     # PEM / PGP private keys: keep the armour lines, drop the body.
     (re.compile(r'(-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----)(.*?)(-----END \2-----)',
@@ -1537,12 +1557,12 @@ _CONTENT_SECRET_PATTERNS = (
     (_TOKEN_FORMATS, lambda m: _REDACTED, False),
     # A secret-named name given a quoted literal: API_KEY = "x", "token": 'x',
     # os.environ['GITHUB_TOKEN'] = 'x'.
-    (re.compile(r'(?i)(\b' + _SECRET_NAME + r'["\']?\]?\s*[:=]\s*)(["\'])([^"\'\n]{4,})\2'),
+    (re.compile(r'(?i)(' + _SECRET_NAME + r'["\']?\]?\s*[:=]\s*)(["\'])([^"\'\n]{4,})\2'),
      lambda m: _keep_or_mask(m, 3, lambda m: f'{m.group(1)}{m.group(2)}{_REDACTED}{m.group(2)}'),
      False),
     # Shell / .env / YAML bare value: export GITHUB_TOKEN=abc, token: abc
     (re.compile(r'(?im)^(\s*(?:export\s+)?' + _SECRET_NAME + r'\s*[=:][ \t]*)'
-                r'([^\s"\'#()\[\]{}`]{4,})(?=[ \t]*(?:#|$))'),
+                r'([^\s"\'#()\[\]{}`]{4,})(?=\s|#|$)'),
      lambda m: _keep_or_mask(m, 2, lambda m: f'{m.group(1)}{_REDACTED}'), True),
     # A literal credential after an auth scheme: "Authorization: Bearer abc…"
     (re.compile(r'(?i)\b((?:proxy-)?authorization\s*:\s*(?:bearer|basic|token)\s+)'
@@ -1660,7 +1680,7 @@ def _db_timeout() -> float:
 
 
 @contextlib.contextmanager
-def _adhoc_db(write: bool = True):
+def _adhoc_db(write: bool = True, timeout: float | None = None):
     """Private. One short-lived connection per call; never held across a fork.
 
     Yields (conn, has_fts). A write connection creates the store if needed
@@ -1671,7 +1691,7 @@ def _adhoc_db(write: bool = True):
     """
     import sqlite3   # stdlib, but imported lazily: a build without it only loses the store
     db = _adhoc_root() / 'tina.db'
-    timeout = _db_timeout()
+    timeout = _db_timeout() if timeout is None else timeout
     if not write:
         if not db.is_file():
             yield None, False
@@ -1704,16 +1724,26 @@ def _adhoc_db(write: bool = True):
         conn.execute(f'PRAGMA busy_timeout = {int(timeout * 1000)}')
         conn.execute('PRAGMA foreign_keys = ON')
         conn.execute('BEGIN IMMEDIATE')
+        # Schema versions. Version 1 is created with CREATE IF NOT EXISTS; any
+        # future version needs real ALTER/migration steps here, because
+        # IF NOT EXISTS leaves an existing older table as it is.
         if conn.execute('PRAGMA user_version').fetchone()[0] < _ADHOC_SCHEMA_VERSION:
+            cols = {r[1] for r in conn.execute('PRAGMA table_info(scripts)')}
+            if cols and 'filename' not in cols:
+                raise TINAError(f'{db} has a pre-release layout; move it aside and retry')
             for stmt in _ADHOC_SCHEMA:
                 conn.execute(stmt)
+            conn.execute(f'PRAGMA user_version = {_ADHOC_SCHEMA_VERSION}')
+        has_fts = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'search'").fetchone()
+        if not has_fts:   # also retried later, in case this Python gained FTS5
             try:
                 conn.execute(_ADHOC_FTS)
+                has_fts = True
+                for (h,) in conn.execute('SELECT hash FROM scripts').fetchall():
+                    _refresh_search(conn, True, h)
             except sqlite3.OperationalError as exc:
                 if 'no such module' not in str(exc):   # only "built without FTS5" is tolerated
                     raise
-            conn.execute(f'PRAGMA user_version = {_ADHOC_SCHEMA_VERSION}')
-        has_fts = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'search'").fetchone()
         yield conn, bool(has_fts)
         conn.execute('COMMIT')
     except BaseException:
@@ -1724,15 +1754,14 @@ def _adhoc_db(write: bool = True):
         conn.close()
 
 
-def _mask_secrets(text: str, language: str | None = None) -> tuple[str, int]:
+def _mask_secrets(text: str, plain: bool = True) -> tuple[str, int]:
     """Private. Mask secret-shaped values in text. Returns (text, n masked).
 
     Idempotent: masking an already-masked text changes nothing, so a stored
-    copy keeps its hash. `language` is the script's; for code languages the
-    shell/.env/YAML bare-value pattern is skipped.
+    copy keeps its hash. `plain` (see _plain_format) enables the bare-value
+    pattern for shell/.env/YAML; pass False for code.
     """
     count = 0
-    plain = language not in _CODE_LANGS
     for pattern, repl, plain_only in _CONTENT_SECRET_PATTERNS:
         if plain_only and not plain:
             continue
@@ -1912,6 +1941,16 @@ def _resolve_stored(ref: str) -> Path:
     return files[0]
 
 
+def _pick_stored(files_hash: Path, filename: str | None) -> Path:
+    """Private. Prefer the file name the index records (the same content may
+    exist under two suffixes if the index was ever lost)."""
+    if filename:
+        indexed = files_hash.parent / filename
+        if indexed.is_file():
+            return indexed
+    return files_hash
+
+
 def _script_keywords(conn, h: str) -> list[str]:
     return [r['keyword'] for r in conn.execute(
         'SELECT keyword FROM keywords WHERE hash = ? ORDER BY source, rowid', (h,))]
@@ -1998,16 +2037,22 @@ def _record_event(conn, has_fts, h, kind, intent, project, session, arguments=No
     _refresh_search(conn, has_fts, h)
 
 
-def _store_script(conn, has_fts, source: Path, text: str, intent: str,
-                  keywords: Sequence[str] | str | None) -> AdhocScript:
-    """Private. Mask, content-address, write and index one script. Records no
-    event. Runs inside the caller's IMMEDIATE transaction, so the read of
-    `existing` and the insert cannot race another writer."""
+def _prepare_script(source: Path, text: str) -> tuple:
+    """Private. Mask and content-address a script: (language, data, hash, n).
+    Done BEFORE the write transaction, so slow masking never holds the lock."""
     import hashlib
     language = _language(source, text)
-    masked_text, n_masked = _mask_secrets(text, language)
+    masked_text, n_masked = _mask_secrets(text, _plain_format(source, language))
     data = masked_text.encode('utf-8', 'surrogateescape')
-    h = hashlib.sha256(data).hexdigest()
+    return language, data, hashlib.sha256(data).hexdigest(), n_masked
+
+
+def _store_script(conn, has_fts, source: Path, text: str, intent: str,
+                  keywords: Sequence[str] | str | None, prepared: tuple) -> AdhocScript:
+    """Private. Write and index one prepared script. Records no event. Runs
+    inside the caller's IMMEDIATE transaction, so the read of `existing` and
+    the insert cannot race another writer."""
+    language, data, h, n_masked = prepared
     existing = conn.execute('SELECT * FROM scripts WHERE hash = ?', (h,)).fetchone()
     if existing is not None:
         filename = existing['filename']
@@ -2087,8 +2132,9 @@ def save_adhoc_script(script_path: str | os.PathLike, intent: str,
     t0 = time.perf_counter()
     try:
         text = _read_script(source)
+        prepared = _prepare_script(source, text)
         with _adhoc_db() as (conn, has_fts):
-            stored = _store_script(conn, has_fts, source, text, intent, keywords)
+            stored = _store_script(conn, has_fts, source, text, intent, keywords, prepared)
             _record_event(conn, has_fts, stored.hash, 'save', intent, _project_dir(None),
                           _session_id())
     except Exception as exc:
@@ -2182,19 +2228,28 @@ def invoke_adhoc_script(script: str | os.PathLike, intent: str | None = None,
 
     stored_intent = None
     if not by_path:
-        if _REDACTED in text:
-            warnings_.append('secret(s) were masked in this stored copy; '
-                             'it may need them restored before it works')
-        try:   # read-only, best effort: the run does not depend on it
-            with _adhoc_db(write=False) as (conn, _fts):
-                row = conn.execute('SELECT intent, superseded_by FROM scripts WHERE hash = ?',
-                                   (h,)).fetchone() if conn is not None else None
-            if row is not None:
-                stored_intent = row['intent']
-                if row['superseded_by']:
-                    warnings_.append(f"superseded by {row['superseded_by']}: use that instead")
+        row = None
+        try:   # read-only, best effort, and quick: the run does not wait on it
+            with _adhoc_db(write=False, timeout=0.25) as (conn, _fts):
+                row = conn.execute('SELECT intent, superseded_by, masked, filename FROM scripts '
+                                   'WHERE hash = ?', (h,)).fetchone() if conn is not None else None
         except Exception as exc:
             capture_error = f'could not read the store: {exc}'
+        if row is not None:
+            stored_intent = row['intent']
+            picked = _pick_stored(run_file, row['filename'])
+            if picked != run_file:
+                run_file = picked
+                text = _read_script(run_file)
+                cmd = _interpreter_for(run_file, text, interpreter)
+            masked = row['masked'] > 0
+            if row['superseded_by']:
+                warnings_.append(f"superseded by {row['superseded_by']}: use that instead")
+        else:   # no index to ask: fall back to looking at the copy itself
+            masked = _REDACTED in text
+        if masked:
+            warnings_.append('secret(s) were masked in this stored copy; '
+                             'it may need them restored before it works')
     run_intent = given_intent or stored_intent or ''
 
     write_log('invoke_adhoc_script', 'started',
@@ -2213,12 +2268,13 @@ def invoke_adhoc_script(script: str | os.PathLike, intent: str | None = None,
 
     stored: AdhocScript | None = None
     try:   # after the run, in one transaction: capture can no longer affect it
+        prepared = _prepare_script(run_file, text)   # masking stays outside the lock
         with _adhoc_db() as (conn, has_fts):
             known = h is not None and conn.execute(
                 'SELECT 1 FROM scripts WHERE hash = ?', (h,)).fetchone() is not None
             if by_path or not known:   # a new script, or a stored file the index lost
                 stored = _store_script(conn, has_fts, run_file, text,
-                                       run_intent or '(no intent recorded)', keywords)
+                                       run_intent or '(no intent recorded)', keywords, prepared)
             else:
                 _add_keywords(conn, h, keywords, run_intent)
                 row = conn.execute('SELECT * FROM scripts WHERE hash = ?', (h,)).fetchone()
@@ -2257,13 +2313,19 @@ def set_adhoc_superseded(ref: str, superseded_by: str | None) -> dict:
         dict with hash and superseded_by.
 
     Raises:
-        TINAError: nothing matches, or the prefix is ambiguous.
+        TINAError: nothing matches `ref` (or a hash given as `superseded_by`),
+            or a prefix is ambiguous.
+        ValueError: a script named as its own replacement.
 
     Example:
         >>> tina.set_adhoc_superseded('3f9a1c2b7d10', 'tina.convert_gpx')
     """
     h = _resolve_stored(ref).name[:64]
     by = (superseded_by or '').strip() or None
+    if by and _HASH_REF.fullmatch(by.lower()):   # another stored script: must exist
+        by = _resolve_stored(by).name[:64]
+        if by == h:
+            raise ValueError('a script cannot supersede itself')
     write_log('set_adhoc_superseded', 'started', parameters={'hash': h, 'superseded_by': by or ''})
     t0 = time.perf_counter()
     try:
@@ -2300,7 +2362,8 @@ def _usage_stats(conn) -> dict[str, dict]:
 
 def _tool_index() -> list[tuple[str, str, str, set[str]]]:
     """Private. What already exists and should win over a throwaway script:
-    exported TINA functions and installed Claude skills (~/.claude/skills).
+    exported TINA functions and user-installed Claude skills (~/.claude/skills;
+    plugin skills are not indexed).
     Returns (kind, name, summary, name_terms, all_terms)."""
     tools = []
     for name in __all__:
@@ -2318,9 +2381,12 @@ def _tool_index() -> list[tuple[str, str, str, set[str]]]:
             except OSError:
                 continue
             name = re.search(r'(?m)^name:\s*(.+)$', head)
-            desc = re.search(r'(?m)^description:\s*(.+)$', head)
+            desc = re.search(r'(?m)^description:[ \t]*(.*)$', head)
             n = (name.group(1).strip().strip('"\'') if name else md.parent.name)
             d = desc.group(1).strip().strip('"\'') if desc else ''
+            if desc and d in ('>', '|', '>-', '|-', '>+', '|+', ''):   # folded/literal block
+                block = re.match(r'((?:[ \t]+.*\n?)+)', head[desc.end() + 1:])
+                d = ' '.join(block.group(1).split()) if block else ''
             tools.append(('skill', n, d[:200], set(_terms(n.replace('-', ' '))),
                           set(_terms(n.replace('-', ' ') + ' ' + d))))
     return tools
@@ -2332,7 +2398,9 @@ def find_adhoc_scripts(query: str, limit: int = 10) -> list[AdhocMatch]:
     Searches three things and ranks them in this order:
 
     1. **TINA functions and installed skills** (up to 3) whose names and
-       descriptions match most of the query. Use these instead of a script.
+       descriptions match most of the query (60%+ of its words). Each goes
+       ahead of any script it matches at least as well as. Consider these
+       before a script.
     2. **Stored ad hoc scripts**, keyword-first: query terms are matched
        against each script's keywords (light stemming and prefix matching,
        so 'renaming' meets 'rename'), ranked by hits; FTS5 (bm25) over every
@@ -2363,20 +2431,22 @@ def find_adhoc_scripts(query: str, limit: int = 10) -> list[AdhocMatch]:
     terms = _terms(query or '')
     if not terms:
         raise ValueError('query has no searchable words')
-    need = len(terms) if len(terms) <= 2 else 2
+    import math
+    need = len(terms) if len(terms) <= 2 else max(2, math.ceil(0.6 * len(terms)))
     tools = []
     for kind, name, summary, name_terms, all_terms in _tool_index():
         n = _overlap(terms, all_terms)
         if n >= need:   # ties go to the tool whose NAME matches more of the query
             tools.append((n, _overlap(terms, name_terms), kind, name, summary))
     tools.sort(key=lambda t: (-t[0], -t[1], t[2], t[3]))
-    out = [AdhocMatch(kind, '', summary, [], 'python' if kind == 'function' else 'skill',
-                      name, n, 0, 0, '')
-           for n, _named, kind, name, summary in tools[:_MAX_TOOL_HITS]]
+    tool_hits = [AdhocMatch(kind, '', summary, [], 'python' if kind == 'function' else 'skill',
+                            name, n, 0, 0, '')
+                 for n, _named, kind, name, summary in tools[:_MAX_TOOL_HITS]]
+    out: list[AdhocMatch] = []
 
     with _adhoc_db(write=False) as (conn, has_fts):
         if conn is None:
-            return out[:max(0, int(limit))]
+            return tool_hits[:max(0, int(limit))]
         kw_hits = {h: _overlap(terms, kw) for h, kw in _all_keyword_terms(conn).items()}
         rank: dict[str, float] = {}
         if has_fts:
@@ -2398,7 +2468,17 @@ def find_adhoc_scripts(query: str, limit: int = 10) -> list[AdhocMatch]:
                                   row['language'], str(sdir / row['filename']), kw_hits.get(h, 0),
                                   s.get('uses', 0), len(s.get('sessions', ())),
                                   s.get('last_used', ''), row['superseded_by']))
-    return out[:max(0, int(limit))]
+    # A tool goes ahead of every script it matches at least as well as (ties
+    # go to the tool); a superseded script never outranks a tool.
+    merged: list[AdhocMatch] = []
+    pending = list(tool_hits)
+    for m in out:
+        hits = 0 if m.superseded_by else m.keyword_hits
+        while pending and pending[0].keyword_hits >= hits:
+            merged.append(pending.pop(0))
+        merged.append(m)
+    merged.extend(pending)
+    return merged[:max(0, int(limit))]
 
 
 def get_adhoc_script(ref: str) -> dict:
@@ -2492,7 +2572,8 @@ def get_adhoc_candidates(min_sessions: int = 2, min_uses: int = 3) -> list[dict]
             theirs = kw.get(other, set())
             if other == h or not mine or not theirs or stats.get(other, empty)['uses'] == 0:
                 continue
-            shared = sum(1 for a in mine if any(_kw_match(a, b) for b in theirs))
+            shared = min(sum(1 for a in mine if any(_kw_match(a, b) for b in theirs)),
+                         sum(1 for b in theirs if any(_kw_match(a, b) for a in mine)))
             if shared >= 2 and shared / len(mine | theirs) >= 0.4:
                 related.append(other)
         family = set(s['sessions'])
@@ -2515,14 +2596,15 @@ def get_adhoc_candidates(min_sessions: int = 2, min_uses: int = 3) -> list[dict]
                           'sessions': len(s['sessions']), 'projects': len(s['projects']),
                           'family_sessions': len(family), 'related': sorted(related),
                           'last_used': s['last_used'], 'reason': '; '.join(reasons)})
-    qualified.sort(key=lambda c: (-c['family_sessions'], -c['uses'], c['hash']))
+    qualified.sort(key=lambda c: (-c['uses'], -c['sessions'], c['hash']))
     out, listed = [], set()
-    for c in qualified:   # one entry per family
+    for c in qualified:   # one entry per family, under its most-used member
         if c['hash'] in listed:
             continue
         listed.add(c['hash'])
         listed.update(c['related'])
         out.append(c)
+    out.sort(key=lambda c: (-c['family_sessions'], -c['uses'], c['hash']))
     return out
 
 
@@ -2898,7 +2980,7 @@ def _main_adhoc(args: argparse.Namespace) -> int:
                 print('no stored script matches', file=sys.stderr)
             for m in matches:
                 if m.kind != 'script':
-                    print(f'{m.kind:<12}{m.path}  hits={m.keyword_hits}  (use this)\n'
+                    print(f'{m.kind:<12}{m.path}  hits={m.keyword_hits}  (consider)\n'
                           f'    {m.intent}')
                     continue
                 gone = f'  SUPERSEDED by {m.superseded_by}' if m.superseded_by else ''

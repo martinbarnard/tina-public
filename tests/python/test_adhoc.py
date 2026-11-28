@@ -519,5 +519,83 @@ class NeglectGuards(AdhocCase):
         self.assertEqual(json.loads(out.stdout)['superseded_by'], 'tina.some_fn')
         self.assertEqual(Cli.tina(self, 'adhoc', 'supersede', r.hash[:8]).returncode, 2)
 
+
+class SecondReview(AdhocCase):
+    """One test per finding of the second review (N1-N11)."""
+
+    def test_41_N1_python_under_other_shebangs_is_code(self):
+        body = 'client = Client(\n    token=token,\n    api_key=api_key,\n)\n'
+        for name, bang in (('b.py', '#!/usr/bin/env -S uv run --script\n'),
+                           ('c', '#!/usr/bin/env pypy3\n')):
+            s = tina.save_adhoc_script(self.script(name, bang + body), f'shebang {name}')
+            self.assertEqual(s.masked, 0, name)
+            self.assertIn('token=token,', Path(s.path).read_text(), name)
+
+    def test_42_N2_a_strong_script_beats_a_weak_function(self):
+        s = tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'nginx to json',
+                                   keywords='nginx,log,parse,json')
+        hits = tina.find_adhoc_scripts('parse nginx log lines into json')
+        self.assertEqual((hits[0].kind, hits[0].hash), ('script', s.hash))
+        self.assertFalse([h for h in hits if h.kind == 'function' and h.keyword_hits < 3])
+        # A function that qualifies (3 of 5 words) still ranks below a script
+        # matching all 5, and above one matching fewer.
+        best = tina.save_adhoc_script(self.script('b.py', 'pass  # b\n'), 'nightly backups',
+                                      keywords='pipeline,step,report,nightly,backup')
+        weak = tina.save_adhoc_script(self.script('c.py', 'pass  # c\n'), 'weak',
+                                      keywords='nightly,cron')
+        order = [(h.kind, h.hash or h.path) for h in
+                 tina.find_adhoc_scripts('pipeline step report nightly backup')]
+        self.assertEqual(order[:3], [('script', best.hash), ('function', 'tina.invoke_pipeline'),
+                                     ('script', weak.hash)])
+
+    def test_43_N3_kebab_chains_mask_in_linear_time(self):
+        import time
+        t0 = time.perf_counter()
+        tina._mask_secrets('a-' * 32768 + '\n', True)     # 64 KB of a-a-a-…
+        tina._mask_secrets('x_' * 32768 + '\n', False)
+        self.assertLess(time.perf_counter() - t0, 2.0)
+
+    def test_44_N4_a_literal_redacted_is_not_a_masked_secret(self):
+        r = tina.invoke_adhoc_script(self.script('a.py', 'print("[REDACTED]")\n'), 'redactor')
+        again = tina.invoke_adhoc_script(r.hash)
+        self.assertEqual(again.warnings, [])
+
+    def test_45_N5_yaml_literals_kept_inline_shell_masked(self):
+        y = tina.save_adhoc_script(self.script('c.yaml', 'pass: true\ntoken: null\nauth: none\n'),
+                                   'yaml literals')
+        self.assertEqual(y.masked, 0)
+        sh = tina.save_adhoc_script(self.script('r.sh', 'API_KEY=abcd1234efgh ./run.sh\n'),
+                                    'inline env')
+        self.assertNotIn('abcd1234efgh', Path(sh.path).read_text())
+
+    def test_46_N6_pre_release_layout_is_refused_not_corrupted(self):
+        import sqlite3
+        self.store.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.store / 'tina.db'))
+        conn.execute('CREATE TABLE scripts (hash TEXT PRIMARY KEY, path TEXT)')
+        conn.commit()
+        conn.close()
+        with self.assertRaises(tina.TINAError):
+            tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'old layout')
+
+    def test_47_N9_folded_skill_descriptions_are_indexed(self):
+        skill = Path(os.environ['HOME']) / '.claude' / 'skills' / 'folded'
+        skill.mkdir(parents=True, exist_ok=True)
+        (skill / 'SKILL.md').write_text('---\nname: folded\ndescription: >\n'
+                                        '  Transcode podcast audio\n  to opus\n---\n')
+        self.addCleanup(lambda: (skill / 'SKILL.md').unlink())
+        hits = tina.find_adhoc_scripts('transcode podcast audio')
+        self.assertEqual((hits[0].kind, hits[0].path), ('skill', 'folded'))
+        self.assertIn('podcast', hits[0].intent)
+
+    def test_48_N11_supersede_validates_its_target(self):
+        a = tina.invoke_adhoc_script(self.script('a.py', 'pass  # a\n'), 'a')
+        with self.assertRaises(ValueError):
+            tina.set_adhoc_superseded(a.hash, a.hash[:10])
+        with self.assertRaises(tina.TINAError):
+            tina.set_adhoc_superseded(a.hash, 'abcdef1234')   # no such stored script
+        b = tina.invoke_adhoc_script(self.script('b.py', 'pass  # b\n'), 'b')
+        self.assertEqual(tina.set_adhoc_superseded(a.hash, b.hash[:8])['superseded_by'], b.hash)
+
 if __name__ == '__main__':
     unittest.main()
