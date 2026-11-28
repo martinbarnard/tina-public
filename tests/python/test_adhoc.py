@@ -580,9 +580,24 @@ class SecondReview(AdhocCase):
         # ...but a stricter interpreter tightens a code file
         r2 = tina.save_adhoc_script(self.script('g.py', 'X=1\n'), 'g')   # baseline: code
         self.assertEqual(tina._text_mode(Path('g.py'), 'X=1\n', 'python', 'bash'), 'shell')
-        # a launcher names no language: uv on a .py file is code, on a bare file data
-        self.assertEqual(tina._text_mode(Path('h.py'), '', 'python', 'uv'), 'code')
-        self.assertEqual(tina._text_mode(Path('h'), '', 'unknown', 'uv'), 'data')
+        # launchers are looked past to the real program; none found means data
+        R = tina._resolve_program
+        self.assertEqual(R(['sudo', '-u', 'deploy', 'bash']), 'bash')
+        self.assertEqual(R(['timeout', '10', 'python3', '-u']), 'python')
+        self.assertEqual(R(['nice', '-n', '5', 'node']), 'node')
+        self.assertEqual(R(['poetry', 'run', 'python']), 'python')
+        self.assertEqual(R(['uv', 'run', '--script']), 'python')
+        self.assertIsNone(R(['nohup']))
+        self.assertIsNone(R(['sudo']))
+        for bang, expect in (('#!/usr/bin/env -S sudo bash\n', 'shell'),
+                             ('#!/usr/bin/env -S timeout 5 sh\n', 'shell'),
+                             ('#!/usr/bin/env nohup\n', 'data'),
+                             ('#!/usr/bin/env -S uv run --script\n', 'code')):
+            lang = tina._language(Path('x.py'), bang)
+            self.assertEqual(tina._text_mode(Path('x.py'), bang, lang), expect, bang)
+        sneaky = tina.save_adhoc_script(
+            self.script('s.py', '#!/usr/bin/env -S sudo bash\nGH_TOKEN=abcd1234efgh\n'), 'sudo')
+        self.assertNotIn('abcd1234efgh', Path(sneaky.path).read_text())
         # shell scripts mask `name: value` heredoc lines too
         hd = tina.save_adhoc_script(self.script('k.sh', 'cat <<EOF\ntoken: abcd1234efgh\nEOF\n'),
                                     'heredoc')

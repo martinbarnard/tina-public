@@ -186,9 +186,10 @@ migration.
     `os.environ['X_TOKEN'] = '…'`);
   - bare values (`export X_TOKEN=…`, `X_TOKEN=… ./run.sh`, `token: …`),
     read according to what runs the file: its shebang, else its extension.
-    `--interpreter` can only make masking stricter, never weaker, and
-    launchers (`uv`, `env`, `sudo`, …) name no language, so a `uv run
-    --script` file counts as code only if its extension is a code one:
+    `--interpreter` can only make masking stricter, never weaker.
+    Launchers (`env`, `sudo`, `timeout 10`, `nice -n 5`, `poetry run`, …)
+    are looked past to the program that really runs the file; if none is
+    named, the file is data. `uv run --script` runs the file as Python:
     - **data** (`.env`, YAML, config, `.txt`, `.json`, `.netrc`, and
       anything unrecognised): the whole value is masked, separators and all;
     - **shell** (bash, sh, dash, ksh, fish, …): `NAME=` values up to a real

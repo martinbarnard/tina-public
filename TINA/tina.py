@@ -1533,17 +1533,46 @@ _SHELL_NAMES = frozenset({'bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'ya
 _SHELL_SUFFIXES = frozenset({'.sh', '.bash', '.zsh', '.ksh', '.fish', '.csh'})
 
 
-# Launchers run something else; they never name the language themselves.
+# Launchers run something else; _resolve_program looks past them.
 _LAUNCHERS = frozenset({'uv', 'uvx', 'env', 'sudo', 'doas', 'nice', 'nohup', 'time', 'timeout',
                         'exec', 'command', 'xargs', 'npx', 'pipx', 'poetry', 'pipenv'})
 _STRICTNESS = {'code': 0, 'shell': 1, 'data': 2}
 
 
+_LAUNCHER_ARG_OPTS = frozenset({'-u', '--user', '-g', '--group', '-C', '--chdir', '-n',
+                                '--adjustment', '-s', '--signal', '-k', '--kill-after',
+                                '--with', '--python', '-p', '--package'})
+
+
+def _resolve_program(argv: Sequence[str]) -> str | None:
+    """Private. The program that really runs a file, looking past launchers:
+    ['sudo', '-u', 'x', 'bash'] -> 'bash'; ['timeout', '10', 'python3'] ->
+    'python'; ['uv', 'run', '--script'] -> 'python'. None when nothing is
+    left to name it (the caller then treats the file as data)."""
+    i, argv = 0, list(argv)
+    while i < len(argv):
+        name = re.sub(r'[\d.]+$', '', os.path.basename(argv[i])).lower()
+        if name not in _LAUNCHERS:
+            return name or None
+        launcher, i = name, i + 1
+        while i < len(argv):   # skip the launcher's own options and arguments
+            tok = argv[i]
+            if tok in _LAUNCHER_ARG_OPTS:
+                i += 2
+            elif (tok.startswith('-') or tok in ('run', 'exec', 'x', 'tool')
+                  or re.fullmatch(r'[\d.]+[smhd]?', tok) or ('=' in tok and not tok.startswith('/'))):
+                i += 1
+            else:
+                break
+        if i >= len(argv):
+            # `uv run --script` / `uv run` / `uvx` with no program: Python runs the file.
+            return 'python' if launcher in ('uv', 'uvx') else None
+    return None
+
+
 def _program_mode(program: str, suffix: str) -> str:
-    """Private. Masking mode implied by the program that runs a file."""
-    name = program.lower()
-    if name in _LAUNCHERS:   # e.g. `uv run --script x.py`: trust only a code extension
-        return 'code' if suffix in _CODE_SUFFIXES else 'data'
+    """Private. Masking mode implied by the (already resolved) program."""
+    name = (program or '').lower()
     if name in _SHELL_NAMES:
         return 'shell'
     return 'code' if name in _CODE_INTERPRETERS else 'data'
@@ -1930,8 +1959,7 @@ def _shebang_cmd(text: str) -> list[str] | None:
 def _language(path: Path, text: str) -> str:
     cmd = _shebang_cmd(text)
     if cmd:
-        name = re.sub(r'[\d.]+$', '', os.path.basename(cmd[0]))
-        return name if name in _LANG_CMD else (name or 'unknown')
+        return _resolve_program(cmd) or 'unknown'
     return _EXT_LANG.get(path.suffix.lower(), 'unknown')
 
 
@@ -2112,8 +2140,8 @@ def _prepare_script(source: Path, text: str,
     language = _language(source, text)
     program = None
     if interpreter:   # may only tighten masking (see _text_mode)
-        first = shlex.split(interpreter)[0] if isinstance(interpreter, str) else list(interpreter)[0]
-        program = re.sub(r'[\d.]+$', '', os.path.basename(first)) or 'unknown'
+        argv = shlex.split(interpreter) if isinstance(interpreter, str) else list(interpreter)
+        program = _resolve_program(argv) or 'unknown'
     masked_text, n_masked = _mask_secrets(text, _text_mode(source, text, language, program))
     data = masked_text.encode('utf-8', 'surrogateescape')
     return language, data, hashlib.sha256(data).hexdigest(), n_masked
