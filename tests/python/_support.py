@@ -59,10 +59,22 @@ class TinaTestCase(unittest.TestCase):
         # in the temp dir, never the user's real file.
         cls._orig_home = os.environ.get('HOME')
         os.environ['HOME'] = str(cls.tmp / 'home')
+        # The ad hoc store follows TINA_HOME; the session id comes from the
+        # environment (CLAUDE_CODE_SESSION_ID is set inside Claude Code), so
+        # pin both: tests must never touch the real ~/.tina, and session
+        # counts must not depend on who runs the suite.
+        cls._orig_env = {k: os.environ.get(k) for k in ('TINA_HOME', 'TINA_SESSION_ID')}
+        os.environ['TINA_HOME'] = str(cls.tmp / 'tina-home')
+        os.environ['TINA_SESSION_ID'] = 'test-session'
 
     @classmethod
     def tearDownClass(cls):
         tina.set_log_root(cls._orig_log_root)
+        for k, v in cls._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         if cls._orig_home is None:
             os.environ.pop('HOME', None)
         else:

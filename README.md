@@ -78,6 +78,7 @@ Get-TINALog -Status failed
 bin/tina run --timeout 60 --retry 2 -- gh pr list --json number   # replays output, returns exit code, logged
 bin/tina pipeline steps.json                                       # fail-soft ordered steps (JSON spec)
 bin/tina log --status failed
+bin/tina adhoc find "dedupe photos"                                # stage 0: search kept ad hoc scripts first
 python3 -m unittest discover -s tests/python -t tests/python       # the port's test suite
 ```
 
@@ -86,7 +87,9 @@ import sys; sys.path.insert(0, 'TINA'); import tina
 r = tina.invoke_process('git', ['--version']); r.succeeded, r.stdout
 ```
 
-**→ [PYTHON.md](PYTHON.md)** has the full name map, examples, and where the port differs.
+The Python port also adds a **Stage 0, the ad hoc script store**: scripts run with `tina adhoc run` are kept with their intent and keywords in `~/.tina`, so a later session can find and reuse them, and reuse across sessions is counted rather than remembered.
+
+**→ [PYTHON.md](PYTHON.md)** has the full name map, examples, the script store, and where the port differs.
 
 > **Driving TINA from Claude Code?** The agent's PowerShell tool runs Windows PowerShell **5.1**, so a direct `Import-Module` is rejected by the `#Requires -Version 7.0` guard. Route through `pwsh` — `& pwsh -NoProfile -ExecutionPolicy Bypass -File <script.ps1>` is the reliable form. Details in [USER-GUIDE.md §2.1](USER-GUIDE.md). Without `pwsh`, use the Python/bash port below; the auto-loaded [`CLAUDE.md`](CLAUDE.md) points sessions at it.
 

@@ -29,6 +29,10 @@ PowerShell -> Python name map (the PowerShell module is kept alongside):
     Get-TINAProvenance           get_provenance
     Update-TINAUserGuidance      update_user_guidance
 
+Python-port-only additions (lifecycle Stage 0, the ad hoc script store):
+save_adhoc_script, invoke_adhoc_script, find_adhoc_scripts, get_adhoc_script,
+get_adhoc_candidates. See PYTHON.md.
+
 Every public function has a full docstring: ``help(tina.invoke_process)``.
 """
 
@@ -79,6 +83,11 @@ __all__ = [
     'register_baked_function',
     'get_provenance',
     'update_user_guidance',
+    'save_adhoc_script',
+    'invoke_adhoc_script',
+    'find_adhoc_scripts',
+    'get_adhoc_script',
+    'get_adhoc_candidates',
 ]
 
 # ============================================================================
@@ -1360,6 +1369,13 @@ capture.
 - **Core functions:** `invoke_process` (one CLI call, retry/timeout),
   `invoke_pipeline` (ordered steps, fail-soft, end-of-run report),
   `start_job`/`wait_jobs` (parallel), `get_log` (what happened).
+- **Ad hoc scripts (keep, find, reuse):** before writing a throwaway script,
+  `tina adhoc find "<what it must do>"`; reuse a hit with
+  `tina adhoc run <hash> -- ARGS`. Run new ones as
+  `tina adhoc run script.py --intent "<one line>" --keywords k1,k2,k3 -- ARGS`
+  (reuse keywords shown by `find`) so they are kept and their reuse counted.
+  `tina adhoc candidates` lists scripts reused across sessions: offer the
+  relay (`tina scaffold`) for those.
 - **Graduated capabilities:**
 {grad_lines}
 - **Full guide:** `{guide}`
@@ -1402,6 +1418,834 @@ capture.
               data={'created': created, 'replaced_block': had_block,
                     'graduated': len(graduated)})
     return GuidanceResult(str(target), block, len(graduated), created, had_block, False)
+
+
+# ============================================================================
+# Ad hoc script store — lifecycle Stage 0 (Python port only)
+# ============================================================================
+#
+# Stage 1 scripts used to vanish with the session scratchpad, so "this was
+# useful twice" rested on an agent's memory. The store keeps every ad hoc
+# script an agent runs or saves, with the intent behind it, so reuse is
+# recorded rather than remembered:
+#
+#   ~/.tina/scripts/adhoc/<sha256>.<ext>   the code (secrets masked), 0600
+#   ~/.tina/tina.db                        SQLite index, 0600:
+#       scripts   one row per distinct script (content-addressed)
+#       keywords  3-6 keywords per script: the cheap stand-in for embeddings
+#       runs      one row per save/run: intent, project, session, outcome
+#       search    FTS5 index over intents + keywords (optional; the keyword
+#                 tier works without it)
+#
+# Search is keyword-first: query terms are matched against each script's
+# keywords (light stemming, prefix match), then FTS5/bm25 over every intent
+# ever recorded for the script fills in the rest. A vector tier can be added
+# later as one more table keyed by hash; nothing here would need migrating.
+#
+# Capture never breaks the work: if the store fails, the script still runs
+# and its real result comes back, with the capture error reported alongside.
+
+_ADHOC_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1');
+CREATE TABLE IF NOT EXISTS scripts (
+    hash TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    source_path TEXT,
+    masked INTEGER NOT NULL DEFAULT 0,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS keywords (
+    hash TEXT NOT NULL REFERENCES scripts(hash),
+    keyword TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (hash, keyword));
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY,
+    hash TEXT NOT NULL REFERENCES scripts(hash),
+    kind TEXT NOT NULL,
+    at TEXT NOT NULL,
+    intent TEXT,
+    project TEXT,
+    session TEXT,
+    arguments TEXT,
+    exit_code INTEGER,
+    succeeded INTEGER,
+    timed_out INTEGER,
+    duration_ms REAL);
+CREATE INDEX IF NOT EXISTS runs_by_hash ON runs(hash);
+"""
+_ADHOC_FTS = ("CREATE VIRTUAL TABLE IF NOT EXISTS search USING "
+              "fts5(hash UNINDEXED, intents, keywords, tokenize='porter unicode61')")
+
+_MAX_KEYWORDS = 6     # most an agent may attach in one call
+_AUTO_KEYWORDS = 4    # how many are derived from the intent when none are given
+_HASH_REF = re.compile(r'[0-9a-f]{6,64}')
+
+_SECRET_NAME = r'[A-Za-z0-9_]*(?:token|secret|password|passwd|api[-_]?key|credential|authorization)[A-Za-z0-9_]*'
+_CONTENT_SECRET_PATTERNS = (
+    # PEM private keys: keep the armour lines, drop the body.
+    (re.compile(r'(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)(.*?)(-----END [A-Z0-9 ]*PRIVATE KEY-----)',
+                re.DOTALL),
+     lambda m: f'{m.group(1)}\n{_REDACTED}\n{m.group(3)}'),
+    # Well-known token formats, wherever they appear.
+    (re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
+                r'|glpat-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}'
+                r'|xox[abprs]-[A-Za-z0-9-]{10,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}'
+                r'|hf_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})'),
+     lambda m: _REDACTED),
+    # A secret-named name given a quoted literal: API_KEY = "x", "token": 'x'.
+    # Values with {…} or $ are templates/references, not secrets: left alone.
+    (re.compile(r'(?i)(\b' + _SECRET_NAME + r'["\']?\s*[:=]\s*)(["\'])([^"\'\n{}$]{4,})\2'),
+     lambda m: f'{m.group(1)}{m.group(2)}{_REDACTED}{m.group(2)}'),
+    # Shell-style bare assignment: export GITHUB_TOKEN=abc123
+    (re.compile(r'(?im)^(\s*(?:export\s+)?' + _SECRET_NAME + r'=)([^\s"\'$`(){}\[\]]{4,})(?=\s|$)'),
+     lambda m: f'{m.group(1)}{_REDACTED}'),
+    # A literal credential after an auth scheme: "Authorization: Bearer abc…"
+    (re.compile(r'(?i)\b((?:proxy-)?authorization\s*:\s*(?:bearer|basic|token)\s+)'
+                r'([A-Za-z0-9._~+/-]{8,}=*)'),
+     lambda m: f'{m.group(1)}{_REDACTED}'),
+    (re.compile(r'(?i)\b(bearer\s+)([A-Za-z0-9._~+/-]{16,}=*)'),
+     lambda m: f'{m.group(1)}{_REDACTED}'),
+    # A password in URL userinfo: https://user:pass@host
+    (re.compile(r'([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@:"\'{}$]+):([^/\s@"\'{}$]+)@'),
+     lambda m: f'{m.group(1)}{m.group(2)}:{_REDACTED}@'),
+)
+
+_EXT_LANG = {'.py': 'python', '.sh': 'bash', '.bash': 'bash', '.zsh': 'zsh', '.js': 'node',
+             '.mjs': 'node', '.cjs': 'node', '.rb': 'ruby', '.pl': 'perl', '.ps1': 'pwsh',
+             '.php': 'php', '.lua': 'lua'}
+_LANG_CMD = {'python': ['python3'], 'bash': ['bash'], 'sh': ['sh'], 'zsh': ['zsh'],
+             'node': ['node'], 'ruby': ['ruby'], 'perl': ['perl'], 'pwsh': ['pwsh', '-File'],
+             'php': ['php'], 'lua': ['lua']}
+_LANG_EXT = {'python': '.py', 'bash': '.sh', 'sh': '.sh', 'zsh': '.zsh', 'node': '.js',
+             'ruby': '.rb', 'perl': '.pl', 'pwsh': '.ps1', 'php': '.php', 'lua': '.lua'}
+
+_STOPWORDS = frozenset("""
+a an the and or of to for in on at by with from into via as is are be been this that these
+those it its using use uses used run runs script scripts file files tool tools helper quick
+simple small some all any each every my our your new get gets make makes do does then than
+over per out up so not no can will just also which what when how from one two few
+""".split())
+_TOKEN = re.compile(r'[a-z0-9][a-z0-9+#]*')
+
+
+@dataclass
+class AdhocScript:
+    """Result object of save_adhoc_script: one stored, content-addressed script."""
+    hash: str
+    path: str
+    language: str
+    intent: str
+    keywords: list[str]
+    masked: int
+    is_new: bool
+    similar: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class AdhocRun:
+    """Result object of invoke_adhoc_script (fail-soft: check `succeeded`).
+
+    `process` is the ProcessResult of the run. `capture_error` is set when
+    the store could not record the script or the run; the run itself still
+    happened and `succeeded` reflects it.
+    """
+    hash: str | None
+    script: AdhocScript | None
+    process: ProcessResult
+    succeeded: bool
+    capture_error: str | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AdhocMatch:
+    """One hit from find_adhoc_scripts, best first."""
+    hash: str
+    intent: str
+    keywords: list[str]
+    language: str
+    path: str
+    keyword_hits: int
+    uses: int
+    sessions: int
+    last_used: str
+
+
+def _adhoc_root() -> Path:
+    """Private. ~/.tina, or $TINA_HOME. Resolved per call so a test's temp
+    HOME (or TINA_HOME) always applies."""
+    env = os.environ.get('TINA_HOME')
+    return Path(env) if env else Path.home() / '.tina'
+
+
+def _private_dir(path: Path) -> Path:
+    """Private. Create `path` (and parents) with the leaf at 0700."""
+    if not path.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+    return path
+
+
+def _adhoc_scripts_dir() -> Path:
+    root = _private_dir(_adhoc_root())
+    return _private_dir(_private_dir(root / 'scripts') / 'adhoc')
+
+
+@contextlib.contextmanager
+def _adhoc_db():
+    """Private. One short-lived connection per call; never held across a
+    fork. Yields (conn, has_fts). Commits on success, rolls back on error."""
+    import sqlite3   # stdlib, but imported lazily: a build without it only loses the store
+    root = _private_dir(_adhoc_root())
+    db = root / 'tina.db'
+    if not db.exists():
+        try:   # create it 0600 before SQLite ever opens it
+            os.close(os.open(db, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            pass
+    if os.name == 'posix' and db.stat().st_mode & 0o077:
+        os.chmod(db, 0o600)
+    conn = sqlite3.connect(str(db), timeout=10)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA busy_timeout = 10000')
+        conn.execute('PRAGMA foreign_keys = ON')
+        conn.executescript(_ADHOC_SCHEMA)
+        try:
+            conn.execute(_ADHOC_FTS)
+            has_fts = True
+        except sqlite3.OperationalError:   # SQLite built without FTS5
+            has_fts = False
+        yield conn, has_fts
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _mask_secrets(text: str) -> tuple[str, int]:
+    """Private. Mask secret-shaped values in script text. Returns (text, n)."""
+    total = 0
+    for pattern, repl in _CONTENT_SECRET_PATTERNS:
+        text, n = pattern.subn(repl, text)
+        total += n
+    return text, total
+
+
+def _norm(word: str) -> str:
+    """Private. Light stemming so 'renaming', 'renamed', 'renames' meet 'rename'
+    (prefix matching in _kw_match bridges the rest)."""
+    w = word.lower()
+    if len(w) >= 6 and w.endswith('ing'):
+        return w[:-3]
+    if len(w) >= 5 and w.endswith('ies'):
+        return w[:-3] + 'y'
+    if len(w) >= 5 and w.endswith('ed'):
+        return w[:-2]
+    if len(w) >= 4 and w.endswith('s') and not w.endswith(('ss', 'us', 'is')):
+        return w[:-1]
+    return w
+
+
+def _raw_tokens(text: str) -> list[str]:
+    """Private. Lower-cased word tokens minus stopwords, in order, de-duplicated."""
+    seen, out = set(), []
+    for tok in _TOKEN.findall(text.lower()):
+        if tok in _STOPWORDS or (len(tok) < 3 and not any(c.isdigit() for c in tok)):
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def _terms(text: str) -> list[str]:
+    """Private. Normalised search terms of `text`, in order, de-duplicated."""
+    seen, out = set(), []
+    for tok in _raw_tokens(text):
+        t = _norm(tok)
+        if t not in seen and t not in _STOPWORDS:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def _kw_match(a: str, b: str) -> bool:
+    return a == b or (min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a)))
+
+
+def _overlap(query_terms: Iterable[str], kw_terms: set[str]) -> int:
+    return sum(1 for q in query_terms if any(_kw_match(q, k) for k in kw_terms))
+
+
+def _clean_keywords(keywords: Sequence[str] | str | None) -> list[str]:
+    """Private. 'a, b' or ['a', 'B c'] -> ['a', 'b-c'], capped at _MAX_KEYWORDS."""
+    if keywords is None:
+        return []
+    if isinstance(keywords, str):
+        keywords = keywords.split(',')
+    out: list[str] = []
+    for k in keywords:
+        k = re.sub(r'\s+', '-', str(k).strip().lower())
+        if k and k not in out:
+            out.append(k)
+    return out[:_MAX_KEYWORDS]
+
+
+def _keyword_terms(keywords: Iterable[str]) -> set[str]:
+    terms: set[str] = set()
+    for k in keywords:
+        terms.update(_terms(k.replace('-', ' ')))
+    return terms
+
+
+def _shebang_cmd(text: str) -> list[str] | None:
+    """Private. '#!/usr/bin/env python3' -> ['python3']; '#!/bin/bash -e' -> ['/bin/bash', '-e']."""
+    if not text.startswith('#!'):
+        return None
+    parts = text[2:].splitlines()[0].split() if text[2:].strip() else []
+    if parts and parts[0].endswith('/env'):
+        parts = [p for p in parts[1:] if p != '-S']
+    return parts or None
+
+
+def _language(path: Path, text: str) -> str:
+    cmd = _shebang_cmd(text)
+    if cmd:
+        name = re.sub(r'[\d.]+$', '', os.path.basename(cmd[0]))
+        return {'python': 'python', 'bash': 'bash', 'sh': 'sh', 'zsh': 'zsh', 'node': 'node',
+                'ruby': 'ruby', 'perl': 'perl', 'pwsh': 'pwsh', 'php': 'php',
+                'lua': 'lua'}.get(name, name or 'unknown')
+    return _EXT_LANG.get(path.suffix.lower(), 'unknown')
+
+
+def _interpreter_for(path: Path, text: str, interpreter: str | Sequence[str] | None) -> list[str]:
+    """Private. How to run a script file: explicit interpreter, else its
+    shebang, else its extension, else the file itself if executable."""
+    import shlex
+    if interpreter:
+        return shlex.split(interpreter) if isinstance(interpreter, str) else list(interpreter)
+    cmd = _shebang_cmd(text)
+    if cmd:
+        return cmd
+    lang = _EXT_LANG.get(path.suffix.lower())
+    if lang:
+        return list(_LANG_CMD[lang])
+    if os.access(path, os.X_OK):
+        return []
+    raise ValueError(f'cannot tell how to run {path}: no shebang and no known extension '
+                     '(pass interpreter=, or --interpreter on the CLI)')
+
+
+def _session_id() -> str:
+    return os.environ.get('TINA_SESSION_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID') or ''
+
+
+def _project_dir(start: str | os.PathLike | None) -> str:
+    """Private. The enclosing git work tree of `start` (default cwd), else `start`."""
+    p = Path(start or os.getcwd()).resolve()
+    for d in (p, *p.parents):
+        if (d / '.git').exists():
+            return str(d)
+    return str(p)
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    """Private. Write `data` to `path` atomically, created 0600."""
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _script_keywords(conn, h: str) -> list[str]:
+    return [r['keyword'] for r in conn.execute(
+        'SELECT keyword FROM keywords WHERE hash = ? ORDER BY source, rowid', (h,))]
+
+
+def _refresh_search(conn, has_fts: bool, h: str) -> None:
+    """Private. Re-index one script: every intent ever recorded, plus keywords."""
+    if not has_fts:
+        return
+    intents = [r[0] for r in conn.execute(
+        'SELECT intent FROM scripts WHERE hash = ? UNION '
+        'SELECT DISTINCT intent FROM runs WHERE hash = ? AND intent IS NOT NULL', (h, h))]
+    conn.execute('DELETE FROM search WHERE hash = ?', (h,))
+    conn.execute('INSERT INTO search (hash, intents, keywords) VALUES (?, ?, ?)',
+                 (h, '\n'.join(intents), ' '.join(k.replace('-', ' ')
+                                                  for k in _script_keywords(conn, h))))
+
+
+def _all_keyword_terms(conn) -> dict[str, set[str]]:
+    by_hash: dict[str, list[str]] = {}
+    for r in conn.execute('SELECT hash, keyword FROM keywords'):
+        by_hash.setdefault(r['hash'], []).append(r['keyword'])
+    return {h: _keyword_terms(kws) for h, kws in by_hash.items()}
+
+
+def _similar(conn, h: str, terms: Iterable[str], limit: int = 3) -> list[dict]:
+    """Private. Other stored scripts sharing 2+ keyword terms with `terms`."""
+    terms = list(terms)
+    scored = []
+    for other, kw in _all_keyword_terms(conn).items():
+        if other == h:
+            continue
+        n = _overlap(terms, kw)
+        if n >= 2:
+            scored.append((n, other))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    out = []
+    for n, other in scored[:limit]:
+        row = conn.execute('SELECT intent FROM scripts WHERE hash = ?', (other,)).fetchone()
+        out.append({'hash': other, 'intent': row['intent'] if row else '',
+                    'keywords': _script_keywords(conn, other), 'shared_keywords': n})
+    return out
+
+
+def _resolve_ref(conn, ref: str):
+    """Private. A full hash or unique prefix (6+ hex chars) -> scripts row."""
+    ref = ref.strip().lower()
+    if not _HASH_REF.fullmatch(ref):
+        raise TINAError(f"'{ref}' is not a stored-script hash (6+ hex characters)")
+    rows = conn.execute("SELECT * FROM scripts WHERE hash LIKE ? || '%' LIMIT 2", (ref,)).fetchall()
+    if not rows:
+        raise TINAError(f'no stored script matches {ref}')
+    if len(rows) > 1:
+        raise TINAError(f'{ref} matches more than one stored script; give more characters')
+    return rows[0]
+
+
+def _record_event(conn, has_fts, h, kind, intent, project, session, arguments=None,
+                  result: ProcessResult | None = None) -> None:
+    conn.execute(
+        'INSERT INTO runs (hash, kind, at, intent, project, session, arguments, exit_code, '
+        'succeeded, timed_out, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (h, kind, _iso(_utcnow()), intent, project, session, arguments,
+         None if result is None else result.exit_code,
+         None if result is None else int(result.succeeded),
+         None if result is None else int(result.timed_out),
+         None if result is None else result.duration_ms))
+    conn.execute('UPDATE scripts SET last_seen = ? WHERE hash = ?', (_iso(_utcnow()), h))
+    _refresh_search(conn, has_fts, h)
+
+
+def _store_script(conn, has_fts, source: Path, text: str, intent: str,
+                  keywords: Sequence[str] | str | None) -> AdhocScript:
+    """Private. Mask, content-address, write and index one script. Records no event."""
+    masked_text, n_masked = _mask_secrets(text)
+    data = masked_text.encode('utf-8', 'surrogateescape')
+    import hashlib
+    h = hashlib.sha256(data).hexdigest()
+    language = _language(source, text)
+    ext = source.suffix if source.suffix else _LANG_EXT.get(language, '')
+    target = _adhoc_scripts_dir() / f'{h}{ext}'
+    if not target.exists():
+        _write_private(target, data)
+
+    now = _iso(_utcnow())
+    existing = conn.execute('SELECT * FROM scripts WHERE hash = ?', (h,)).fetchone()
+    if existing is None:
+        conn.execute('INSERT INTO scripts (hash, path, language, intent, source_path, masked, '
+                     'first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                     (h, str(target), language, intent, str(source), n_masked, now, now))
+    given = _clean_keywords(keywords)
+    for k in given:
+        conn.execute("INSERT OR IGNORE INTO keywords (hash, keyword, source) VALUES (?, ?, 'agent')",
+                     (h, k))
+    have = _script_keywords(conn, h)
+    if len(have) < 3:   # top up from the intent so every script is findable
+        for k in _raw_tokens(intent):
+            if len(have) >= _AUTO_KEYWORDS:
+                break
+            if k not in have:
+                conn.execute("INSERT OR IGNORE INTO keywords (hash, keyword, source) "
+                             "VALUES (?, ?, 'auto')", (h, k))
+                have.append(k)
+    _refresh_search(conn, has_fts, h)
+    kws = _script_keywords(conn, h)
+    similar = _similar(conn, h, _keyword_terms(kws) | set(_terms(intent)))
+    return AdhocScript(h, str(target), language,
+                       existing['intent'] if existing is not None else intent,
+                       kws, n_masked if existing is None else existing['masked'],
+                       existing is None, similar)
+
+
+def _read_script(path: Path) -> str:
+    # surrogateescape: non-UTF-8 bytes survive the round trip unchanged.
+    return path.read_bytes().decode('utf-8', 'surrogateescape')
+
+
+def save_adhoc_script(script_path: str | os.PathLike, intent: str,
+                      keywords: Sequence[str] | str | None = None) -> AdhocScript:
+    """Keep an ad hoc script in the store, with the intent behind it.
+
+    Lifecycle Stage 0. The script is copied to ~/.tina/scripts/adhoc/ under
+    its SHA-256 (identical scripts are stored once), secret-shaped values are
+    masked in the copy, and the intent and keywords are indexed so a later
+    session can find it with find_adhoc_scripts. Each save is recorded as one
+    use, so the same script saved from several sessions shows up in
+    get_adhoc_candidates. Use invoke_adhoc_script instead when you are about
+    to run the script anyway: it saves and runs in one step.
+
+    Keywords are the search handle: pass 3-6 that a later agent would search
+    for, reusing keywords already seen in find_adhoc_scripts results so the
+    vocabulary converges. With none given, up to 4 are taken from the intent.
+
+    Args:
+        script_path: The script file to keep.
+        intent: One line saying what the script does and why it was written.
+        keywords: List or comma-separated string; at most 6 are kept per call.
+
+    Returns:
+        AdhocScript: hash, stored path, language, keywords, how many secrets
+        were masked, whether it was new, and up to 3 similar stored scripts.
+
+    Raises:
+        TINAError: the script file does not exist.
+        ValueError: intent is empty.
+
+    Example:
+        >>> s = tina.save_adhoc_script('/tmp/dedupe.py', 'dedupe photos by perceptual hash',
+        ...                            keywords=['dedupe', 'photo', 'perceptual-hash'])
+        >>> s.hash[:12], s.is_new, s.similar
+    """
+    if not isinstance(intent, str) or not intent.strip():
+        raise ValueError('intent must be a non-empty one-line description')
+    source = Path(script_path).expanduser().resolve()
+    if not source.is_file():
+        raise TINAError(f'script not found: {script_path}')
+    intent, _ = _mask_secrets(intent.strip())
+    write_log('save_adhoc_script', 'started', parameters={'script_path': str(source), 'intent': intent})
+    t0 = time.perf_counter()
+    try:
+        text = _read_script(source)
+        with _adhoc_db() as (conn, has_fts):
+            stored = _store_script(conn, has_fts, source, text, intent, keywords)
+            _record_event(conn, has_fts, stored.hash, 'save', intent, _project_dir(None),
+                          _session_id())
+    except Exception as exc:
+        write_log('save_adhoc_script', 'failed', parameters={'script_path': str(source)},
+                  duration_ms=(time.perf_counter() - t0) * 1000.0, error_message=str(exc))
+        raise
+    write_log('save_adhoc_script', 'succeeded', parameters={'script_path': str(source)},
+              duration_ms=(time.perf_counter() - t0) * 1000.0,
+              data={'hash': stored.hash, 'is_new': stored.is_new, 'masked': stored.masked})
+    return stored
+
+
+def invoke_adhoc_script(script: str | os.PathLike, intent: str | None = None,
+                        argument_list: Sequence[str] = (), *,
+                        keywords: Sequence[str] | str | None = None,
+                        interpreter: str | Sequence[str] | None = None,
+                        working_directory: str | None = None,
+                        timeout_seconds: float = 300,
+                        success_exit_codes: Sequence[int] | int = (0,)) -> AdhocRun:
+    """Run an ad hoc script through invoke_process and keep it in the store.
+
+    Lifecycle Stage 0: the default way to run a throwaway script. `script` is
+    either a file path or the hash (or a unique 6+ character prefix) of a
+    stored script.
+
+    - **A path:** the script is saved (as save_adhoc_script) and the ORIGINAL
+      file is run, so masking never changes what runs. `intent` is required.
+    - **A hash:** the stored copy is run. This is reuse, and it is what moves
+      a script toward graduation. If secrets were masked in the stored copy,
+      a warning is added: the copy may need them back before it works.
+
+    The interpreter is `interpreter` if given, else the script's shebang,
+    else one implied by its extension (.py -> python3, .sh -> bash, ...),
+    else the file itself if executable. Every run is recorded with its
+    intent, project (git work tree), session and outcome.
+
+    Capture never breaks the run: if the store fails, the script still runs
+    and `capture_error` says what went wrong.
+
+    Args:
+        script: Path to a script, or a stored script's hash/prefix.
+        intent: What this run is for. Required for a path; for a hash it
+            defaults to the stored intent. Recorded per run, and searchable.
+        argument_list: Arguments passed to the script.
+        keywords: As for save_adhoc_script; added to the script's keywords.
+        interpreter: Command to run the script with, e.g. 'python3' or
+            ['uv', 'run'].
+        working_directory: Directory to run in (default: current).
+        timeout_seconds: Hard timeout; the process tree is killed after it.
+        success_exit_codes: Exit codes that count as success.
+
+    Returns:
+        AdhocRun: hash, stored script, the ProcessResult, succeeded,
+        capture_error and warnings.
+
+    Raises:
+        TINAError: no such file and no stored script matches `script`, or
+            the interpreter is not found.
+        ValueError: a path was given without an intent, or there is no way
+            to tell how to run the script.
+
+    Example:
+        >>> r = tina.invoke_adhoc_script('/tmp/dedupe.py', 'dedupe holiday photos',
+        ...                              ['~/Pictures/2026'], keywords='dedupe,photo')
+        >>> r.succeeded, r.hash[:12], r.process.stdout
+        >>> tina.invoke_adhoc_script(r.hash[:12], argument_list=['~/Pictures/2025'])
+    """
+    args = [str(a) for a in _as_list(argument_list)]
+    session, project = _session_id(), _project_dir(working_directory)
+    capture_error: str | None = None
+    warnings_: list[str] = []
+    stored: AdhocScript | None = None
+    h: str | None = None
+    path = Path(script).expanduser()
+
+    if path.is_file():
+        if not isinstance(intent, str) or not intent.strip():
+            raise ValueError('intent is required when running a script by path')
+        run_file = path.resolve()
+        text = _read_script(run_file)
+        cmd = _interpreter_for(run_file, text, interpreter)
+        intent, _ = _mask_secrets(intent.strip())
+        try:
+            with _adhoc_db() as (conn, has_fts):
+                stored = _store_script(conn, has_fts, run_file, text, intent, keywords)
+            h = stored.hash
+        except Exception as exc:   # never let capture break the run
+            capture_error = f'could not store script: {exc}'
+    else:
+        if not _HASH_REF.fullmatch(str(script).strip().lower()):
+            raise TINAError(f'no such script file, and not a stored-script hash: {script}')
+        with _adhoc_db() as (conn, has_fts):
+            row = _resolve_ref(conn, str(script))
+            h = row['hash']
+            if keywords:
+                for k in _clean_keywords(keywords):
+                    conn.execute("INSERT OR IGNORE INTO keywords (hash, keyword, source) "
+                                 "VALUES (?, ?, 'agent')", (h, k))
+                _refresh_search(conn, has_fts, h)
+            kws = _script_keywords(conn, h)
+            stored = AdhocScript(h, row['path'], row['language'], row['intent'], kws,
+                                 row['masked'], False, [])
+        run_file = Path(stored.path)
+        if not run_file.is_file():
+            raise TINAError(f'stored copy is missing: {run_file}')
+        if stored.masked:
+            warnings_.append(f'{stored.masked} secret(s) were masked in this stored copy; '
+                             'it may need them restored before it works')
+        cmd = _interpreter_for(run_file, _read_script(run_file), interpreter)
+        intent = _mask_secrets(intent.strip())[0] if isinstance(intent, str) and intent.strip() \
+            else stored.intent
+
+    write_log('invoke_adhoc_script', 'started',
+              parameters={'script': str(script), 'hash': h or '', 'intent': intent})
+    t0 = time.perf_counter()
+    exe, pre = (cmd[0], cmd[1:]) if cmd else (str(run_file), [])
+    argv = pre + ([str(run_file)] if cmd else []) + args
+    try:
+        result = invoke_process(exe, argv, working_directory=working_directory,
+                                timeout_seconds=timeout_seconds,
+                                success_exit_codes=success_exit_codes)
+    except BaseException as exc:
+        write_log('invoke_adhoc_script', 'failed', parameters={'hash': h or ''},
+                  duration_ms=(time.perf_counter() - t0) * 1000.0, error_message=str(exc))
+        raise
+
+    if h is not None:
+        try:
+            with _adhoc_db() as (conn, has_fts):
+                _record_event(conn, has_fts, h, 'run', intent, project, session,
+                              ' '.join(_redact_args(args)), result)
+        except Exception as exc:   # never let capture break the run
+            capture_error = f'could not record run: {exc}'
+
+    write_log('invoke_adhoc_script', 'succeeded' if result.succeeded else 'failed',
+              parameters={'hash': h or ''}, duration_ms=(time.perf_counter() - t0) * 1000.0,
+              error_message=None if result.succeeded else
+              ('timed out' if result.timed_out else f'exit code {result.exit_code}'),
+              data={'capture_error': capture_error} if capture_error else None)
+    return AdhocRun(h, stored, result, result.succeeded, capture_error, warnings_)
+
+
+def _usage_stats(conn) -> dict[str, dict]:
+    """Private. Per script: uses (saves + successful runs), sessions, projects, last use."""
+    stats: dict[str, dict] = {}
+    for r in conn.execute(
+            "SELECT hash, session, project, at FROM runs "
+            "WHERE kind = 'save' OR (kind = 'run' AND succeeded = 1)"):
+        s = stats.setdefault(r['hash'], {'uses': 0, 'sessions': set(), 'projects': set(),
+                                         'last_used': ''})
+        s['uses'] += 1
+        s['sessions'].add(r['session'] or '')
+        s['projects'].add(r['project'] or '')
+        s['last_used'] = max(s['last_used'], r['at'])
+    return stats
+
+
+def find_adhoc_scripts(query: str, limit: int = 10) -> list[AdhocMatch]:
+    """Search the ad hoc script store before writing a new script.
+
+    Keyword-first: the query's terms are matched against each script's
+    keywords (light stemming and prefix matching, so 'renaming' meets
+    'rename'), and scripts are ranked by how many terms hit. Full-text search
+    (FTS5, bm25) over every intent recorded for a script then fills in
+    matches the keywords missed. Ties go to the more-used script.
+
+    Pure getter: writes no log events.
+
+    Args:
+        query: What you are about to write, in plain words.
+        limit: Most results to return.
+
+    Returns:
+        list[AdhocMatch], best first: hash, intent, keywords, language,
+        stored path, keyword_hits, uses, sessions, last_used.
+
+    Raises:
+        ValueError: the query has no searchable words.
+
+    Example:
+        >>> for m in tina.find_adhoc_scripts('find duplicate images'):
+        ...     print(m.hash[:12], m.keyword_hits, m.intent, m.keywords)
+    """
+    terms = _terms(query or '')
+    if not terms:
+        raise ValueError('query has no searchable words')
+    with _adhoc_db() as (conn, has_fts):
+        kw_hits = {h: _overlap(terms, kw) for h, kw in _all_keyword_terms(conn).items()}
+        rank: dict[str, float] = {}
+        if has_fts:
+            match = ' OR '.join(f'"{t}"*' for t in _raw_tokens(query))
+            try:
+                for r in conn.execute('SELECT hash, bm25(search, 0.0, 1.0, 4.0) AS rank '
+                                      'FROM search WHERE search MATCH ? ORDER BY rank LIMIT 200',
+                                      (match,)):
+                    rank[r['hash']] = r['rank']
+            except Exception:   # a query FTS5 rejects still gets the keyword tier
+                rank = {}
+        stats = _usage_stats(conn)
+        hits = [h for h in set(rank) | {h for h, n in kw_hits.items() if n > 0}]
+        hits.sort(key=lambda h: (-kw_hits.get(h, 0), rank.get(h, float('inf')),
+                                 -stats.get(h, {}).get('uses', 0), h))
+        out = []
+        for h in hits[:max(0, int(limit))]:
+            row = conn.execute('SELECT * FROM scripts WHERE hash = ?', (h,)).fetchone()
+            if row is None:
+                continue
+            s = stats.get(h, {})
+            out.append(AdhocMatch(h, row['intent'], _script_keywords(conn, h), row['language'],
+                                  row['path'], kw_hits.get(h, 0), s.get('uses', 0),
+                                  len(s.get('sessions', ())), s.get('last_used', '')))
+    return out
+
+
+def get_adhoc_script(ref: str) -> dict:
+    """Return one stored script: its record, keywords, every use, and its code.
+
+    Pure getter: writes no log events.
+
+    Args:
+        ref: The script's hash, or a unique prefix of 6+ hex characters.
+
+    Returns:
+        dict with hash, path, language, intent, keywords, masked, source_path,
+        first_seen, last_seen, runs (oldest first) and code.
+
+    Raises:
+        TINAError: nothing matches, or the prefix is ambiguous.
+
+    Example:
+        >>> s = tina.get_adhoc_script('3f9a1c2b7d10')
+        >>> print(s['code']); [r['intent'] for r in s['runs']]
+    """
+    with _adhoc_db() as (conn, _has_fts):
+        row = _resolve_ref(conn, ref)
+        h = row['hash']
+        runs = [dict(r) for r in conn.execute(
+            'SELECT kind, at, intent, project, session, arguments, exit_code, succeeded, '
+            'timed_out, duration_ms FROM runs WHERE hash = ? ORDER BY id', (h,))]
+        info = dict(row)
+        info['keywords'] = _script_keywords(conn, h)
+    info['runs'] = runs
+    try:
+        info['code'] = _read_script(Path(info['path']))
+    except OSError as exc:
+        info['code'] = None
+        info['code_error'] = str(exc)
+    return info
+
+
+def get_adhoc_candidates(min_sessions: int = 2, min_uses: int = 3) -> list[dict]:
+    """List stored scripts whose reuse says they may deserve the relay.
+
+    A script qualifies when it was used (saved, or run successfully) in at
+    least `min_sessions` distinct sessions, or at least `min_uses` times in
+    all. Near-duplicates count together: scripts whose keyword sets largely
+    agree (2+ shared terms and Jaccard >= 0.4) form a family, so the same
+    idea rewritten in three sessions qualifies even though every copy has a
+    different hash. A qualifying script is a prompt to offer Stage 1 -> 2
+    (`tina scaffold`), not a graduation in itself.
+
+    Pure getter: writes no log events.
+
+    Args:
+        min_sessions: Distinct sessions (own or family) needed to qualify.
+        min_uses: Total uses of the script itself needed to qualify.
+
+    Returns:
+        list[dict], strongest first: hash, intent, keywords, path, uses,
+        sessions, projects, family_sessions, related (hashes), last_used,
+        reason.
+
+    Example:
+        >>> for c in tina.get_adhoc_candidates():
+        ...     print(c['hash'][:12], c['reason'], c['intent'])
+    """
+    with _adhoc_db() as (conn, _has_fts):
+        kw = _all_keyword_terms(conn)
+        stats = _usage_stats(conn)
+        rows = {r['hash']: r for r in conn.execute('SELECT * FROM scripts')}
+        out = []
+        for h, row in rows.items():
+            mine = kw.get(h, set())
+            related = []
+            for other, theirs in kw.items():
+                if other == h or not mine or not theirs:
+                    continue
+                shared = sum(1 for a in mine if any(_kw_match(a, b) for b in theirs))
+                if shared >= 2 and shared / len(mine | theirs) >= 0.4:
+                    related.append(other)
+            s = stats.get(h, {'uses': 0, 'sessions': set(), 'projects': set(), 'last_used': ''})
+            family = set(s['sessions'])
+            for other in related:
+                family |= stats.get(other, {}).get('sessions', set())
+            reasons = []
+            if len(s['sessions']) >= min_sessions:
+                reasons.append(f"used in {len(s['sessions'])} sessions")
+            elif len(family) >= min_sessions and related:
+                reasons.append(f'family used in {len(family)} sessions')
+            if s['uses'] >= min_uses:
+                reasons.append(f"used {s['uses']} times")
+            if not reasons:
+                continue
+            out.append({'hash': h, 'intent': row['intent'], 'keywords': _script_keywords(conn, h),
+                        'path': row['path'], 'uses': s['uses'], 'sessions': len(s['sessions']),
+                        'projects': len(s['projects']), 'family_sessions': len(family),
+                        'related': sorted(related), 'last_used': s['last_used'],
+                        'reason': '; '.join(reasons)})
+    out.sort(key=lambda c: (-c['family_sessions'], -c['uses'], c['hash']))
+    return out
 
 
 # ============================================================================
@@ -1522,6 +2366,41 @@ def _build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser('guidance', help="refresh TINA's block in ~/.claude/CLAUDE.md")
     g.add_argument('--path', help='target file (default ~/.claude/CLAUDE.md)')
     g.add_argument('--preview', action='store_true', help='print the block, write nothing')
+
+    ad = sub.add_parser('adhoc', help='stage 0: keep, find and reuse ad hoc scripts',
+                        description='The ad hoc script store (~/.tina, or $TINA_HOME). Find '
+                        'before you write; run scratch scripts through it so they are kept '
+                        'and their reuse is counted.')
+    asub = ad.add_subparsers(dest='adhoc_command', required=True)
+    ar = asub.add_parser('run', help='run a script (path or stored hash) and keep it',
+                         description='Runs SCRIPT through invoke_process and records the run. '
+                         'SCRIPT is a file path (saved, then the original is run; --intent '
+                         'required) or a stored hash/prefix (the stored copy is run). Script '
+                         'arguments go after "--". Exit codes as for `tina run`.')
+    ar.add_argument('script')
+    ar.add_argument('--intent', help='one line: what this script/run is for')
+    ar.add_argument('--keywords', help='comma-separated, 3-6 words a later search would use')
+    ar.add_argument('--interpreter', help='e.g. python3, "uv run" (default: shebang/extension)')
+    ar.add_argument('--timeout', type=float, default=300)
+    ar.add_argument('--ok-codes', default='0', help='comma-separated success exit codes')
+    ar.add_argument('--cwd')
+    ar.add_argument('--json', action='store_true')
+    asv = asub.add_parser('save', help='keep a script without running it')
+    asv.add_argument('script')
+    asv.add_argument('--intent', required=True)
+    asv.add_argument('--keywords')
+    asv.add_argument('--json', action='store_true')
+    af = asub.add_parser('find', help='search stored scripts (keywords first, then intents)')
+    af.add_argument('query', nargs='+')
+    af.add_argument('--limit', type=int, default=10)
+    af.add_argument('--json', action='store_true')
+    ash = asub.add_parser('show', help='one stored script: record, uses and code')
+    ash.add_argument('ref', help='hash or unique 6+ character prefix')
+    ash.add_argument('--json', action='store_true')
+    ac = asub.add_parser('candidates', help='scripts reused enough to offer the relay')
+    ac.add_argument('--min-sessions', type=int, default=2)
+    ac.add_argument('--min-uses', type=int, default=3)
+    ac.add_argument('--json', action='store_true')
     return p
 
 
@@ -1536,7 +2415,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point. Exit codes: a run's own code (124 timeout, 127 not
     found, 128+N killed by signal N); pipeline/parallel 0 ok / 1 something
     failed; 2 for usage errors, bad specs and invalid arguments."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    script_args: list[str] = []
+    if argv[:2] == ['adhoc', 'run'] and '--' in argv:
+        # Everything after the first "--" belongs to the script, even if it
+        # looks like one of tina's own options.
+        i = argv.index('--')
+        argv, script_args = argv[:i], argv[i + 1:]
     args = _build_parser().parse_args(argv)
+    args.script_args = script_args
     if os.name == 'posix' and threading.current_thread() is threading.main_thread():
         # SIGTERM -> SystemExit, so in-flight children are killed, not orphaned.
         signal.signal(signal.SIGTERM, _raise_exit)
@@ -1645,6 +2532,106 @@ def _main(args: argparse.Namespace) -> int:
             print(r.block)
         else:
             _print_json({k: v for k, v in asdict(r).items() if k != 'block'})
+        return 0
+
+    if c == 'adhoc':
+        return _main_adhoc(args)
+
+    return 2  # pragma: no cover
+
+
+def _short(h: str | None) -> str:
+    return (h or '')[:12]
+
+
+def _print_similar(similar: list[dict]) -> None:
+    for s in similar:
+        print(f"tina adhoc: similar stored script {_short(s['hash'])} "
+              f"[{', '.join(s['keywords'])}]: {s['intent']}", file=sys.stderr)
+
+
+def _main_adhoc(args: argparse.Namespace) -> int:
+    a = args.adhoc_command
+
+    if a == 'run':
+        try:
+            r = invoke_adhoc_script(
+                args.script, args.intent, args.script_args, keywords=args.keywords,
+                interpreter=args.interpreter, working_directory=args.cwd,
+                timeout_seconds=args.timeout,
+                success_exit_codes=[int(x) for x in args.ok_codes.split(',') if x])
+        except TINAError as exc:
+            print(f'tina adhoc run: {exc}', file=sys.stderr)
+            return 127 if 'not found on PATH' in str(exc) else 2
+        if args.json:
+            _print_json(r)
+        else:
+            sys.stdout.write(r.process.stdout)
+            sys.stderr.write(r.process.stderr)
+            if r.script is not None:
+                state = 'new' if r.script.is_new else 'already stored'
+                print(f'tina adhoc: kept as {_short(r.hash)} ({state}) '
+                      f"[{', '.join(r.script.keywords)}]", file=sys.stderr)
+                _print_similar(r.script.similar)
+            for w in r.warnings:
+                print(f'tina adhoc: warning: {w}', file=sys.stderr)
+            if r.capture_error:
+                print(f'tina adhoc: {r.capture_error}', file=sys.stderr)
+        if r.process.timed_out:
+            return 124
+        return 0 if r.succeeded else _exit_code(r.process.exit_code)
+
+    if a == 'save':
+        s = save_adhoc_script(args.script, args.intent, keywords=args.keywords)
+        if args.json:
+            _print_json(s)
+        else:
+            print(f"{s.hash}  {'new' if s.is_new else 'already stored'}  "
+                  f"[{', '.join(s.keywords)}]  masked={s.masked}\n    {s.path}")
+            _print_similar(s.similar)
+        return 0
+
+    if a == 'find':
+        matches = find_adhoc_scripts(' '.join(args.query), limit=args.limit)
+        if args.json:
+            _print_json(matches)
+        else:
+            if not matches:
+                print('no stored script matches', file=sys.stderr)
+            for m in matches:
+                print(f'{_short(m.hash)}  {m.language}  hits={m.keyword_hits} uses={m.uses} '
+                      f"sessions={m.sessions}  [{', '.join(m.keywords)}]\n"
+                      f'    {m.intent}\n    {m.path}')
+        return 0
+
+    if a == 'show':
+        info = get_adhoc_script(args.ref)
+        if args.json:
+            _print_json(info)
+        else:
+            print(f"{info['hash']}  {info['language']}  masked={info['masked']}\n"
+                  f"intent:   {info['intent']}\n"
+                  f"keywords: {', '.join(info['keywords'])}\n"
+                  f"path:     {info['path']}\n"
+                  f"uses:")
+            for r in info['runs']:
+                outcome = '' if r['kind'] == 'save' else \
+                    (' ok' if r['succeeded'] else f" exit={r['exit_code']}")
+                print(f"  {r['at']}  {r['kind']}{outcome}  {r['intent'] or ''}")
+            print('--- code ---')
+            sys.stdout.write(info['code'] or f"(unreadable: {info.get('code_error')})\n")
+        return 0
+
+    if a == 'candidates':
+        cands = get_adhoc_candidates(args.min_sessions, args.min_uses)
+        if args.json:
+            _print_json(cands)
+        else:
+            if not cands:
+                print('no candidates yet', file=sys.stderr)
+            for c in cands:
+                print(f"{_short(c['hash'])}  {c['reason']}  [{', '.join(c['keywords'])}]\n"
+                      f"    {c['intent']}\n    {c['path']}")
         return 0
 
     return 2  # pragma: no cover

@@ -42,6 +42,7 @@ r = tina.invoke_process('git', ['--version']); r.succeeded, r.stdout
 | run several commands concurrently | `tina parallel` / `start_job` + `wait_jobs` |
 | hand-roll `time`, `$?` capture, `timeout`, or `2>&1` merging | stop — that is already `invoke_process`'s result object |
 | work out what happened in an earlier run | `tina log` / `get_log` |
+| write a throwaway script | first `tina adhoc find "<what it does>"`; run new ones with `tina adhoc run script --intent "…" --keywords a,b,c -- ARGS` |
 
 `bin/tina info` lists everything exported; `bin/tina <command> --help` and
 `help(tina.<function>)` have the per-parameter detail — don't guess.
@@ -61,12 +62,14 @@ r = tina.invoke_process('git', ['--version']); r.succeeded, r.stdout
 - **Keep the suite green:**
   `python3 -m unittest discover -s tests/python -t tests/python`.
   Tests must never write to the real `TINA/logs/` (use `TinaTestCase`) and
-  must never touch the real `~/.claude/CLAUDE.md` (always pass `path=`).
+  must never touch the real `~/.claude/CLAUDE.md` (always pass `path=`) or the
+  real `~/.tina` store (`TinaTestCase` points `TINA_HOME` at a temp dir).
 
 ## Proactive graduation
 
 When an ad hoc script has solved a real task **more than once**, say so and
-offer to run it through the relay — don't wait to be asked. Scaffold it with
+offer to run it through the relay — don't wait to be asked. `tina adhoc
+candidates` lists the scripts the store has seen reused across sessions. Scaffold it with
 `bin/tina scaffold`. A skill becomes a module function only after passing
 skill-creator's formal eval loop; `register_baked_function` enforces that and
 will refuse without evidence on disk.

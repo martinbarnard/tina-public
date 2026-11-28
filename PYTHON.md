@@ -27,6 +27,11 @@ PowerShell.
 | `Register-TINABakedFunction` | `register_baked_function(fn, skill, evidence, notes=)` | `register FN SKILL EVIDENCE [--notes]` |
 | `Get-TINAProvenance` | `get_provenance()` | `provenance` |
 | `Update-TINAUserGuidance` | `update_user_guidance(path=, preview=)` | `guidance [--path P] [--preview]` |
+| — (Python only) | `invoke_adhoc_script(script, intent, args, keywords=, interpreter=)` | `adhoc run SCRIPT --intent I [--keywords a,b,c] -- ARGS` |
+| — (Python only) | `save_adhoc_script(path, intent, keywords=)` | `adhoc save SCRIPT --intent I [--keywords]` |
+| — (Python only) | `find_adhoc_scripts(query, limit=)` | `adhoc find QUERY…` |
+| — (Python only) | `get_adhoc_script(ref)` | `adhoc show HASH` |
+| — (Python only) | `get_adhoc_candidates(min_sessions=, min_uses=)` | `adhoc candidates` |
 
 Parameters are snake_case versions of the PowerShell ones (`-RetryCount` is
 `retry_count`, and so on). Result objects are dataclasses with snake_case
@@ -102,6 +107,70 @@ streams while the command runs, and stdout and stderr arrive as two separate
 blocks. For binary output or live progress, call the tool directly, or read
 `--json`.
 
+## The ad hoc script store (lifecycle Stage 0)
+
+The relay starts at Stage 1, an ad hoc script that "has worked more than
+once". Without a record, that rests on an agent remembering an earlier
+session, and the script itself is gone with the scratchpad. The store keeps
+every ad hoc script an agent runs through it, with the intent behind it, so
+reuse is found and counted instead of remembered.
+
+```bash
+tina adhoc find "convert gpx to geojson"            # before writing anything new
+tina adhoc run 3f9a1c2b7d10 -- track.gpx            # reuse a hit (hash or 6+ char prefix)
+tina adhoc run conv.py --intent "convert GPX tracks to GeoJSON" \
+    --keywords gpx,geojson,convert -- track.gpx     # a new script: kept, then run
+tina adhoc show 3f9a1c2b7d10                        # record, every use, and the code
+tina adhoc candidates                               # reused across sessions: offer the relay
+```
+
+- **Where it lives.** `~/.tina/` (or `$TINA_HOME`), created `0700`. The
+  code goes in `scripts/adhoc/<sha256>.<ext>`, and the index is the SQLite
+  file `tina.db`; both are `0600`. Scripts are content-addressed, so an
+  identical script is stored once and an exact repeat is spotted for free.
+  Nothing is ever deleted.
+- **What is recorded.** Per script: language, first intent, keywords,
+  source path. Per use (`runs` table): kind (`save`/`run`), time, that
+  use's intent, project (enclosing git work tree), session
+  (`$TINA_SESSION_ID`, else Claude Code's `$CLAUDE_CODE_SESSION_ID`), the
+  arguments (secret-masked as in the log), exit code and duration.
+- **Keywords are the search handle.** Pass 3–6 words a later agent would
+  search for, reusing ones `find` shows so the vocabulary converges. With
+  none given, up to 4 are taken from the intent.
+- **How search ranks.** Keyword-first: query terms are matched against each
+  script's keywords with light stemming and prefix matching (`renaming`
+  meets `rename`), ranked by hits. SQLite FTS5 (bm25, Porter stemming) over
+  every intent recorded for the script fills in the rest; ties go to the
+  more-used script. Synonyms do not match (`duplicate` will not find
+  `dedupe`), so try a second phrasing. A vector tier (for example fastembed
+  plus sqlite-vec, as an optional extra) can be added later as one more
+  table keyed by hash, with no migration.
+- **Running.** By path: the script is stored and the *original* file is run.
+  By hash: the stored copy is run. The interpreter is `--interpreter`, else
+  the shebang, else the extension (`.py` → `python3`, `.sh` → `bash`, …).
+  Exit codes are as for `tina run`; script arguments go after `--`, even
+  ones that look like tina's own options.
+- **Secrets.** Secret-shaped values are masked in the stored copy, the
+  intent and the recorded arguments: well-known token formats (`ghp_…`,
+  `sk-…`, `AKIA…`, `xox?-…`), quoted literals assigned to secret-named
+  names, shell `export X_TOKEN=…`, `Authorization: Bearer …`, URL
+  passwords and PEM private-key bodies. References and templates
+  (`os.environ["API_KEY"]`, `f"Bearer {token}"`) are left alone. A stored
+  copy that had a secret masked warns when it is run by hash, because it
+  may need the secret back.
+- **Capture never breaks the run.** If the store fails (locked database,
+  full disk), the script still runs and its real result comes back, with
+  `capture_error` saying what went wrong.
+- **Candidates.** A script qualifies when it was used (saved, or run
+  successfully) in 2+ distinct sessions, or 3+ times in all. Near-duplicates
+  count together: scripts whose keyword sets largely agree (2+ shared terms,
+  Jaccard ≥ 0.4) form a family, so the same idea rewritten in three
+  sessions qualifies although every copy has a different hash. A candidate
+  is a prompt to offer Stage 1 → 2 (`tina scaffold`), not a graduation.
+- **Not in the PowerShell module.** These five functions are Stage 0
+  infrastructure, so they have no provenance record; `get_provenance`
+  audits only baked functions.
+
 ## Where the port differs, and why
 
 - **Jobs are processes, not threads.** `Wait-TINAJob` *stops* jobs that
@@ -157,6 +226,7 @@ blocks. For binary output or live progress, call the tool directly, or read
   example git's `--author`) is the accepted cost. Log files are created
   `0600`. This is defence in depth, not a secrets feature: still keep
   credentials out of arguments where the tool allows it.
+- **The ad hoc script store is Python-only.** See the section above.
 - **Arguments.** A plain string for `argument_list` or `success_exit_codes`
   becomes a one-element list, the way PowerShell's `[string[]]` and
   `[int[]]` coerce a scalar.

@@ -8,6 +8,16 @@ Claude Code follows it verbatim; deviations get written back here.
 > bake into `tina.py` following the conventions in `PYTHON.md`. Stage 1 scripts
 > may be Python or bash, not only PowerShell. See `PYTHON.md` for the name map.
 
+## Lifecycle Stage 0: keep every ad hoc script (Python port)
+
+Before writing a throwaway script, search for one: `tina adhoc find "<what
+it must do>"`, and reuse a hit with `tina adhoc run <hash> -- ARGS`. Run a
+new script as `tina adhoc run script.py --intent "<one line>" --keywords
+k1,k2,k3 -- ARGS` so it is kept with its intent and its reuse is counted.
+`tina adhoc candidates` lists scripts used across sessions (or by a family of
+near-duplicates): those are the Stage 1 → 2 trigger below, backed by a
+record instead of memory. Details: `PYTHON.md`, "The ad hoc script store".
+
 ## Lifecycle Stage 1 → 2: Script becomes Skill
 
 Trigger: an ad hoc PowerShell script has demonstrably solved its task at

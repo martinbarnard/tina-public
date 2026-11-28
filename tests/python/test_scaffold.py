@@ -25,7 +25,7 @@ class Scaffold(TinaTestCase):
         self.assertTrue(tina.Path(info['module_root']).exists())
         self.assertTrue(tina.Path(info['log_root']).exists())
         self.assertIn('get_info', info['exported_functions'])
-        self.assertEqual(len(info['exported_functions']), 14)
+        self.assertEqual(len(info['exported_functions']), 19)
 
     def test_recreates_logs_and_skills_source_if_deleted(self):
         # On a temp COPY of the module — never the live skills-source/.
