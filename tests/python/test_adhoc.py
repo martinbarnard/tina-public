@@ -160,7 +160,7 @@ class Running(AdhocCase):
         self.assertTrue(r.succeeded)
         self.assertIn('still ran', r.process.stdout)
         self.assertIsNone(r.hash)
-        self.assertIn('could not store', r.capture_error)
+        self.assertIn('could not record the run', r.capture_error)
 
     def test_11_logging_contract(self):
         tina.invoke_adhoc_script(self.script('a.py', 'pass\n'), 'log me')
@@ -233,10 +233,10 @@ class Candidates(AdhocCase):
         self.session('s3')
         tina.save_adhoc_script(self.script('c.py', 'pass  # c\n'), 'unrelated thing',
                                keywords='dedupe,invoices,pdf')
-        c = {x['hash']: x for x in tina.get_adhoc_candidates()}
-        self.assertEqual(set(c), {a.hash, b.hash})
-        self.assertEqual(c[a.hash]['related'], [b.hash])
-        self.assertIn('family', c[a.hash]['reason'])
+        c = tina.get_adhoc_candidates()
+        self.assertEqual(len(c), 1, 'a family is listed once')
+        self.assertEqual({c[0]['hash'], *c[0]['related']}, {a.hash, b.hash})
+        self.assertIn('family', c[0]['reason'])
 
     def test_18_many_uses_in_one_session_qualify(self):
         p = self.script('a.py', 'pass\n')
@@ -279,11 +279,245 @@ class Cli(AdhocCase):
         self.assertEqual(missing.returncode, 127)
 
     def test_21_never_touches_the_real_store(self):
-        real = Path(os.path.expanduser('~')) / '.tina'
-        self.assertTrue(str(real).startswith(str(self.tmp)),
-                        'HOME must point into the temp dir during tests')
-        self.assertTrue(os.environ['TINA_HOME'].startswith(str(self.tmp)))
+        # With TINA_HOME unset the store falls back to ~/.tina, and HOME is
+        # the temp dir during tests: prove the fallback lands there.
+        del os.environ['TINA_HOME']
+        s = tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'fallback root')
+        self.assertTrue(s.path.startswith(str(self.tmp / 'home' / '.tina')), s.path)
 
+
+
+class ReviewRegressions(AdhocCase):
+    """One test per finding of the first code review (M = major, m = minor)."""
+
+    def _lock_db(self):
+        import sqlite3
+        conn = sqlite3.connect(str(self.store / 'tina.db'), isolation_level=None)
+        conn.execute('BEGIN EXCLUSIVE')
+        self.addCleanup(conn.close)
+        return conn
+
+    def test_22_M1_run_by_hash_survives_a_locked_store(self):
+        first = tina.invoke_adhoc_script(self.script('a.py', 'print("ran")\n'), 'lock test')
+        os.environ['TINA_DB_TIMEOUT'] = '0.3'
+        self.addCleanup(os.environ.pop, 'TINA_DB_TIMEOUT', None)
+        self._lock_db()
+        r = tina.invoke_adhoc_script(first.hash[:8], keywords='more,words')
+        self.assertTrue(r.succeeded)
+        self.assertIn('ran', r.process.stdout)
+        self.assertIsNotNone(r.capture_error)
+
+    def test_23_M1_run_by_hash_survives_a_read_only_store(self):
+        first = tina.invoke_adhoc_script(self.script('a.py', 'print("ran")\n'), 'ro test')
+        db = self.store / 'tina.db'
+        os.chmod(db, 0o400)
+        self.addCleanup(os.chmod, db, 0o600)
+        r = tina.invoke_adhoc_script(first.hash)
+        self.assertTrue(r.succeeded)
+        self.assertIn('could not record', r.capture_error)
+        # and reads still work against a read-only store
+        self.assertEqual(len(tina.find_adhoc_scripts('ro test')), 1)
+
+    def test_24_M2_concurrent_writers_of_one_new_script(self):
+        p = self.script('a.py', 'import time; time.sleep(0.2); print("x")\n')
+        code = ('import sys; sys.path.insert(0, %r); import tina; tina.set_log_root(%r); '
+                'r = tina.invoke_adhoc_script(sys.argv[1], "race"); '
+                'print("CAPTURE", r.capture_error)') % (str(REPO / 'TINA'), str(self.tmp / 'logs'))
+        procs = [subprocess.Popen([PY, '-c', code, str(p)], stdout=subprocess.PIPE, text=True,
+                                  env={**os.environ, 'TINA_SESSION_ID': f's{i}'})
+                 for i in range(6)]
+        outs = [pr.communicate(timeout=60)[0] for pr in procs]
+        for o in outs:
+            self.assertIn('CAPTURE None', o)
+        hits = tina.find_adhoc_scripts('race')
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].uses, 6)
+        self.assertEqual(hits[0].sessions, 6)
+
+    def test_25_M3_token_formats_in_arguments_are_masked(self):
+        ghp, ant = 'ghp_' + 'C' * 36, 'sk-ant-' + 'd' * 40
+        r = tina.invoke_adhoc_script(self.script('a.py', 'pass\n'), 'push', [ghp, ant, 'plain'])
+        info = json.dumps(tina.get_adhoc_script(r.hash))
+        logs = json.dumps(tina.get_log())
+        for blob in (info, logs):
+            self.assertNotIn('CCCCCCCC', blob)
+            self.assertNotIn('dddddddd', blob)
+        self.assertIn('[REDACTED] [REDACTED] plain', info)
+
+    def test_26_M4_ordinary_code_is_not_mangled(self):
+        body = '\n'.join([
+            'client = Client(',
+            '    token=token,',
+            '    api_key=api_key,',
+            '    password=args.password,',
+            ')',
+            'MAX_TOKENS=4096',
+            'tokenizer_name = "bert-base-uncased"',
+            'TOKEN_URL = "https://oauth2.googleapis.com/token"',
+            'CREDENTIALS_FILE = "service-account.json"',
+            "fts = \"fts5(x, tokenize='porter unicode61')\"",
+            '',
+        ])
+        s = tina.save_adhoc_script(self.script('c.py', body), 'normal python')
+        self.assertEqual(Path(s.path).read_text(), body)
+        self.assertEqual(s.masked, 0)
+        sh = tina.save_adhoc_script(self.script('c.sh', 'MAX_TOKENS=4096\nTOKEN_URL=https://x/y\n'),
+                                    'normal shell')
+        self.assertEqual(sh.masked, 0)
+
+    def test_27_m1_more_secret_shapes_are_masked(self):
+        cases = {
+            'a.py': ('password = "pa$$w0rd123"', 'pa$$w0rd123'),
+            'b.py': ("os.environ['GITHUB_TOKEN'] = 'abcd1234wxyz'", 'abcd1234wxyz'),
+            'c.sh': ('export DB_PASS=hunter2hunter2', 'hunter2hunter2'),
+            'd.sh': ('MYSQL_PWD=s3cretpw', 's3cretpw'),
+            'e.yaml': ('token: abcdef123456', 'abcdef123456'),
+            'f.py': ('jwt = "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"', 'SflKxwRJ'),
+            'g.txt': ('-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n'
+                      '-----END PGP PRIVATE KEY BLOCK-----', 'lQOYBF'),
+            'h.py': ('dsn = "postgres://app:pa$$word9@db:5432/x"', 'pa$$word9'),
+        }
+        for name, (line, secret) in cases.items():
+            s = tina.save_adhoc_script(self.script(name, line + '\n'), f'case {name}')
+            self.assertNotIn(secret, Path(s.path).read_text(), name)
+
+    def test_28_M5_masking_is_linear_on_long_lines(self):
+        import time
+        line = 'x = "' + 'ab12' * 65536 + '"\n'          # 256 KB, one line
+        words = ('alpha beta_gamma delta ' * 12000) + '\n'
+        t0 = time.perf_counter()
+        tina._mask_secrets(line, 'python')
+        tina._mask_secrets(words, None)
+        self.assertLess(time.perf_counter() - t0, 2.0)
+
+    def test_29_m2_never_successful_scripts_are_not_candidates(self):
+        a = tina.invoke_adhoc_script(self.script('a.py', 'pass  # a\n'), 'dedupe photos',
+                                     keywords='dedupe,photo,perceptual-hash')
+        self.session('s2')
+        tina.invoke_adhoc_script(self.script('b.py', 'pass  # b\n'), 'dedupe pics',
+                                 keywords='dedupe,photo,hash')
+        self.session('s3')
+        bad = tina.invoke_adhoc_script(self.script('c.py', 'import sys; sys.exit(1)\n'),
+                                       'dedupe broken', keywords='dedupe,photo,perceptual')
+        hashes = {h for c in tina.get_adhoc_candidates() for h in (c['hash'], *c['related'])}
+        self.assertIn(a.hash, hashes)
+        self.assertNotIn(bad.hash, hashes)
+
+    def test_30_m3_no_session_id_is_not_a_session(self):
+        p = self.script('a.py', 'pass\n')
+        os.environ['TINA_SESSION_ID'] = ''
+        saved = os.environ.pop('CLAUDE_CODE_SESSION_ID', None)
+        if saved is not None:
+            self.addCleanup(os.environ.__setitem__, 'CLAUDE_CODE_SESSION_ID', saved)
+        r = tina.invoke_adhoc_script(p, 'xylophone tuning')
+        self.session('named')
+        tina.invoke_adhoc_script(r.hash)
+        self.assertEqual(tina.get_adhoc_candidates(), [])
+        self.assertEqual(tina.find_adhoc_scripts('xylophone')[0].sessions, 1)
+
+    def test_31_m5_exit_zero_outside_ok_codes_fails(self):
+        p = self.script('a.py', 'pass\n')
+        self.assertEqual(Cli.tina(self, 'adhoc', 'run', str(p), '--intent', 'x',
+                                  '--ok-codes', '3').returncode, 1)
+        self.assertEqual(Cli.tina(self, 'run', '--ok-codes', '3', '--', PY, '-c', 'pass')
+                         .returncode, 1)
+
+    def test_32_m4_cli_database_errors_exit_2(self):
+        tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'probe')
+        self._lock_db()
+        env_code = ('import os, sys; os.environ["TINA_DB_TIMEOUT"] = "0.3"; '
+                    'sys.path.insert(0, %r); import tina; tina.set_log_root(%r); '
+                    'sys.exit(tina.main(sys.argv[1:]))') % (str(REPO / 'TINA'), str(self.tmp / 'logs'))
+        r = subprocess.run([PY, '-c', env_code, 'adhoc', 'find', 'probe'],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+
+    def test_33_m7_m8_short_words_count_and_redacted_does_not(self):
+        s = tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'backup the db to s3')
+        self.assertIn('db', s.keywords)
+        self.assertEqual(tina.find_adhoc_scripts('db')[0].hash, s.hash)
+        t = tina.save_adhoc_script(self.script('b.py', 'pass  # b\n'),
+                                   'push with ghp_' + 'E' * 36 + ' token')
+        self.assertNotIn('redacted', t.keywords)
+
+    def test_34_m10_shebang_env_options(self):
+        a = self.script('a', '#!/usr/bin/env -S %s -B\nimport sys; print(sys.flags.dont_write_bytecode)\n'
+                        % PY)
+        self.assertIn('1', tina.invoke_adhoc_script(a, 'env -S').process.stdout)
+        b = self.script('b', '#!/usr/bin/env -i %s\nprint("clean env")\n' % PY)
+        self.assertIn('clean env', tina.invoke_adhoc_script(b, 'env -i').process.stdout)
+
+    def test_35_m11_store_can_move(self):
+        import shutil
+        r = tina.invoke_adhoc_script(self.script('a.py', 'print("moved ok")\n'), 'move me')
+        moved = self.tmp / f'moved-{self._testMethodName}'
+        shutil.copytree(self.store, moved)
+        os.environ['TINA_HOME'] = str(moved)
+        again = tina.invoke_adhoc_script(r.hash[:10])
+        self.assertIn('moved ok', again.process.stdout)
+        self.assertTrue(tina.get_adhoc_script(r.hash)['path'].startswith(str(moved)))
+        self.assertTrue(tina.find_adhoc_scripts('move')[0].path.startswith(str(moved)))
+
+    def test_36_m13_keywords_stay_capped(self):
+        p = self.script('a.py', 'pass\n')
+        r = tina.invoke_adhoc_script(p, 'one two three four five', keywords='k1,k2')
+        for batch in ('k3,k4,k5', 'k6,k7,k8', 'k9,k10'):
+            r = tina.invoke_adhoc_script(r.hash, keywords=batch)
+        self.assertEqual(len(tina.get_adhoc_script(r.hash)['keywords']), 6)
+
+
+class NeglectGuards(AdhocCase):
+    """Existing tools must not lose out to throwaway scripts."""
+
+    def test_37_tina_functions_and_skills_rank_first(self):
+        skill = Path(os.environ['HOME']) / '.claude' / 'skills' / 'gpx-tools'
+        skill.mkdir(parents=True, exist_ok=True)
+        (skill / 'SKILL.md').write_text('---\nname: gpx-tools\n'
+                                        'description: Convert GPX tracks to GeoJSON\n---\n')
+        self.addCleanup(lambda: (skill / 'SKILL.md').unlink())
+        s = tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'convert gpx to geojson',
+                                   keywords='gpx,geojson,convert')
+        hits = tina.find_adhoc_scripts('convert gpx geojson')
+        self.assertEqual([(h.kind, h.path) for h in hits[:1]], [('skill', 'gpx-tools')])
+        self.assertEqual(hits[1].hash, s.hash)
+        fn = tina.find_adhoc_scripts('invoke pipeline')
+        self.assertEqual((fn[0].kind, fn[0].path), ('function', 'tina.invoke_pipeline'))
+
+    def test_38_superseded_scripts_step_aside(self):
+        old = tina.invoke_adhoc_script(self.script('a.py', 'pass  # a\n'), 'parse nginx logs',
+                                       keywords='nginx,logs,parse')
+        new = tina.invoke_adhoc_script(self.script('b.py', 'pass  # b\n'), 'parse nginx logs v2',
+                                       keywords='nginx,logs,parse')
+        tina.set_adhoc_superseded(old.hash[:8], new.hash)
+        hits = [h for h in tina.find_adhoc_scripts('nginx logs') if h.kind == 'script']
+        self.assertEqual([h.hash for h in hits], [new.hash, old.hash])
+        self.assertEqual(hits[1].superseded_by, new.hash)
+        r = tina.invoke_adhoc_script(old.hash)
+        self.assertTrue(any('superseded' in w for w in r.warnings))
+        for sid in ('s2', 's3'):
+            self.session(sid)
+            tina.invoke_adhoc_script(old.hash)
+        self.assertNotIn(old.hash, [c['hash'] for c in tina.get_adhoc_candidates()])
+        tina.set_adhoc_superseded(old.hash, None)
+        self.assertIsNone(tina.get_adhoc_script(old.hash)['superseded_by'])
+
+    def test_39_big_families_are_flagged_for_consolidation(self):
+        for i, sid in enumerate(('s1', 's2', 's3')):
+            self.session(sid)
+            tina.invoke_adhoc_script(self.script(f'{i}.py', f'pass  # {i}\n'), f'resize images {i}',
+                                     keywords='resize,images,thumbnail')
+        c = tina.get_adhoc_candidates()
+        self.assertEqual(len(c), 1)
+        self.assertIn('3 near-duplicates: consolidate', c[0]['reason'])
+
+    def test_40_cli_supersede(self):
+        p = self.script('a.py', 'pass\n')
+        r = tina.invoke_adhoc_script(p, 'x')
+        out = Cli.tina(self, 'adhoc', 'supersede', r.hash[:8], 'tina.some_fn')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout)['superseded_by'], 'tina.some_fn')
+        self.assertEqual(Cli.tina(self, 'adhoc', 'supersede', r.hash[:8]).returncode, 2)
 
 if __name__ == '__main__':
     unittest.main()

@@ -42,7 +42,7 @@ r = tina.invoke_process('git', ['--version']); r.succeeded, r.stdout
 | run several commands concurrently | `tina parallel` / `start_job` + `wait_jobs` |
 | hand-roll `time`, `$?` capture, `timeout`, or `2>&1` merging | stop — that is already `invoke_process`'s result object |
 | work out what happened in an earlier run | `tina log` / `get_log` |
-| write a throwaway script | first `tina adhoc find "<what it does>"`; run new ones with `tina adhoc run script --intent "…" --keywords a,b,c -- ARGS` |
+| write a throwaway script | first `tina adhoc find "<what it does>"` (TINA functions and skills come first; read a script hit with `tina adhoc show`); run new ones with `tina adhoc run script --intent "…" --keywords a,b,c -- ARGS` |
 
 `bin/tina info` lists everything exported; `bin/tina <command> --help` and
 `help(tina.<function>)` have the per-parameter detail — don't guess.

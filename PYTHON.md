@@ -32,6 +32,7 @@ PowerShell.
 | — (Python only) | `find_adhoc_scripts(query, limit=)` | `adhoc find QUERY…` |
 | — (Python only) | `get_adhoc_script(ref)` | `adhoc show HASH` |
 | — (Python only) | `get_adhoc_candidates(min_sessions=, min_uses=)` | `adhoc candidates` |
+| — (Python only) | `set_adhoc_superseded(ref, by)` | `adhoc supersede HASH BY` / `--clear` |
 
 Parameters are snake_case versions of the PowerShell ones (`-RetryCount` is
 `retry_count`, and so on). Result objects are dataclasses with snake_case
@@ -117,57 +118,92 @@ reuse is found and counted instead of remembered.
 
 ```bash
 tina adhoc find "convert gpx to geojson"            # before writing anything new
-tina adhoc run 3f9a1c2b7d10 -- track.gpx            # reuse a hit (hash or 6+ char prefix)
+tina adhoc show 3f9a1c2b7d10                        # read a hit: record, uses, code
+tina adhoc run 3f9a1c2b7d10 -- track.gpx            # reuse it (hash or 6+ char prefix)
 tina adhoc run conv.py --intent "convert GPX tracks to GeoJSON" \
-    --keywords gpx,geojson,convert -- track.gpx     # a new script: kept, then run
-tina adhoc show 3f9a1c2b7d10                        # record, every use, and the code
+    --keywords gpx,geojson,convert -- track.gpx     # a new script: run, then kept
 tina adhoc candidates                               # reused across sessions: offer the relay
+tina adhoc supersede 3f9a1c2b7d10 tina.convert_gpx  # it graduated, or was replaced
 ```
+
+**The order an agent should follow** (the guidance block says the same):
+a graduated capability or installed skill first, then `tina adhoc find`,
+and only then a new script. `find` enforces the first step itself:
+
+1. **TINA functions and installed skills** (`~/.claude/skills/*/SKILL.md`)
+   that match most of the query come first, up to 3, marked "use this".
+2. **Stored scripts**, ranked keyword-first: query terms are matched against
+   each script's keywords with light stemming and prefix matching
+   (`renaming` meets `rename`), ranked by hits. SQLite FTS5 (bm25, Porter
+   stemming) over every intent recorded for the script fills in the rest;
+   ties go to the more-used script.
+3. **Superseded scripts** last, with what replaced them.
+
+Synonyms do not match (`duplicate` will not find `dedupe`), so try a second
+phrasing. A vector tier (for example fastembed plus sqlite-vec, as an
+optional extra) can be added later as one more table keyed by hash, with no
+migration.
 
 - **Where it lives.** `~/.tina/` (or `$TINA_HOME`), created `0700`. The
   code goes in `scripts/adhoc/<sha256>.<ext>`, and the index is the SQLite
   file `tina.db`; both are `0600`. Scripts are content-addressed, so an
-  identical script is stored once and an exact repeat is spotted for free.
-  Nothing is ever deleted.
+  identical script is stored once. The index records file names relative to
+  the store, so the store can be moved. Nothing is ever deleted.
 - **What is recorded.** Per script: language, first intent, keywords,
-  source path. Per use (`runs` table): kind (`save`/`run`), time, that
-  use's intent, project (enclosing git work tree), session
+  source path, superseded_by. Per use (`runs` table): kind (`save`/`run`),
+  time, that use's intent, project (enclosing git work tree), session
   (`$TINA_SESSION_ID`, else Claude Code's `$CLAUDE_CODE_SESSION_ID`), the
-  arguments (secret-masked as in the log), exit code and duration.
+  arguments (secret-masked), exit code and duration.
 - **Keywords are the search handle.** Pass 3–6 words a later agent would
-  search for, reusing ones `find` shows so the vocabulary converges. With
-  none given, up to 4 are taken from the intent.
-- **How search ranks.** Keyword-first: query terms are matched against each
-  script's keywords with light stemming and prefix matching (`renaming`
-  meets `rename`), ranked by hits. SQLite FTS5 (bm25, Porter stemming) over
-  every intent recorded for the script fills in the rest; ties go to the
-  more-used script. Synonyms do not match (`duplicate` will not find
-  `dedupe`), so try a second phrasing. A vector tier (for example fastembed
-  plus sqlite-vec, as an optional extra) can be added later as one more
-  table keyed by hash, with no migration.
-- **Running.** By path: the script is stored and the *original* file is run.
-  By hash: the stored copy is run. The interpreter is `--interpreter`, else
-  the shebang, else the extension (`.py` → `python3`, `.sh` → `bash`, …).
-  Exit codes are as for `tina run`; script arguments go after `--`, even
-  ones that look like tina's own options.
+  search for, reusing ones `find` shows so the vocabulary converges. A
+  script carries at most 6; keywords an agent gives displace ones derived
+  from the intent. With none given, up to 4 come from the intent.
+  Two-letter words (`db`, `s3`, `pr`) count.
+- **Running.** By path: the *original* file runs, then it is stored. By
+  hash: the stored copy runs, found on disk without the database. The
+  interpreter is `--interpreter`, else the shebang (including `env -S` and
+  `env -i` forms), else the extension (`.py` → `python3`, `.sh` → `bash`,
+  …). Exit codes are as for `tina run` (and never 0 for a failure); script
+  arguments go after `--`, even ones that look like tina's own options.
+- **Capture never delays or breaks the run.** The script runs first; the
+  store is written afterwards, in one transaction. A locked, read-only or
+  broken store comes back as `capture_error` next to the real result.
+  Writers take the lock up front (`BEGIN IMMEDIATE`), so parallel runs of
+  the same new script are all recorded. The lock wait is
+  `$TINA_DB_TIMEOUT` seconds (default 10). `find`, `show` and `candidates`
+  open the store read-only.
 - **Secrets.** Secret-shaped values are masked in the stored copy, the
-  intent and the recorded arguments: well-known token formats (`ghp_…`,
-  `sk-…`, `AKIA…`, `xox?-…`), quoted literals assigned to secret-named
-  names, shell `export X_TOKEN=…`, `Authorization: Bearer …`, URL
-  passwords and PEM private-key bodies. References and templates
-  (`os.environ["API_KEY"]`, `f"Bearer {token}"`) are left alone. A stored
-  copy that had a secret masked warns when it is run by hash, because it
-  may need the secret back.
-- **Capture never breaks the run.** If the store fails (locked database,
-  full disk), the script still runs and its real result comes back, with
-  `capture_error` saying what went wrong.
+  intent and the recorded arguments (and, through the same patterns, in
+  every `invoke_process` log line):
+  - well-known formats anywhere: `ghp_…`, `github_pat_…`, `glpat-…`,
+    `sk-…`, `sk-ant-…`, `xox?-…`, `AKIA…`/`ASIA…`, `AIza…`, `hf_…`,
+    `npm_…`, JWTs;
+  - quoted literals given to a name whose *last* part is a secret word
+    (`GITHUB_TOKEN`, `db_pass`, `client_secret`, `MYSQL_PWD`,
+    `os.environ['X_TOKEN'] = '…'`);
+  - in shell, `.env` and YAML files only: bare values (`export
+    X_TOKEN=…`, `token: …`);
+  - `Authorization: Bearer …`, URL passwords, PEM and PGP private keys.
+
+  Names that merely contain a secret word are left alone (`TOKEN_URL`,
+  `MAX_TOKENS`, `tokenizer_name`, `CREDENTIALS_FILE`), as are references and
+  templates (`$VAR`, `${VAR}`, `{token}`, URLs) and Python keyword arguments
+  (`token=token,`). A stored copy that had a secret masked warns when it is
+  run by hash. This is defence in depth: keep secrets out of scripts.
 - **Candidates.** A script qualifies when it was used (saved, or run
-  successfully) in 2+ distinct sessions, or 3+ times in all. Near-duplicates
-  count together: scripts whose keyword sets largely agree (2+ shared terms,
-  Jaccard ≥ 0.4) form a family, so the same idea rewritten in three
-  sessions qualifies although every copy has a different hash. A candidate
-  is a prompt to offer Stage 1 → 2 (`tina scaffold`), not a graduation.
-- **Not in the PowerShell module.** These five functions are Stage 0
+  successfully) in 2+ distinct named sessions, or 3+ times in all.
+  Near-duplicates count together: scripts whose keyword sets largely agree
+  (2+ shared terms, Jaccard ≥ 0.4) form a family, so the same idea
+  rewritten in several sessions qualifies although every copy has a
+  different hash. Each family is listed once, and a family of 3+ is flagged
+  to be consolidated into one generic script. Scripts that never succeeded,
+  and superseded scripts, never qualify. A candidate is a prompt to offer
+  Stage 1 → 2 (`tina scaffold`), not a graduation.
+- **Superseded.** When a script graduates, or a better one replaces it,
+  `tina adhoc supersede HASH BY` (BY is `tina.<fn>`, `skill:<name>` or a
+  hash) moves it to the bottom of `find`, makes it warn when run, and drops
+  it from candidates.
+- **Not in the PowerShell module.** These six functions are Stage 0
   infrastructure, so they have no provenance record; `get_provenance`
   audits only baked functions.
 

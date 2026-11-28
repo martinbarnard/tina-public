@@ -16,7 +16,11 @@ new script as `tina adhoc run script.py --intent "<one line>" --keywords
 k1,k2,k3 -- ARGS` so it is kept with its intent and its reuse is counted.
 `tina adhoc candidates` lists scripts used across sessions (or by a family of
 near-duplicates): those are the Stage 1 → 2 trigger below, backed by a
-record instead of memory. Details: `PYTHON.md`, "The ad hoc script store".
+record instead of memory. When a script graduates (Stage 2 skill or Stage 3
+function), mark it so it stops competing with what replaced it:
+`tina adhoc supersede <hash> skill:<name>` or `tina.<function>`. A family of
+3+ near-duplicates is flagged for consolidation: make one generic script
+before scaffolding. Details: `PYTHON.md`, "The ad hoc script store".
 
 ## Lifecycle Stage 1 → 2: Script becomes Skill
 
