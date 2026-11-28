@@ -184,10 +184,13 @@ migration.
   - quoted literals given to a name whose *last* part is a secret word
     (`GITHUB_TOKEN`, `db_pass`, `client_secret`, `MYSQL_PWD`,
     `os.environ['X_TOKEN'] = '…'`);
-  - in plain formats only (shell scripts, `.env`, YAML, ini/conf/toml):
-    bare values (`export X_TOKEN=…`, `X_TOKEN=… ./run.sh`, `token: …`).
-    Anything run by another interpreter is code, including `uv run
-    --script` and `pypy3` shebangs;
+  - bare values (`export X_TOKEN=…`, `X_TOKEN=… ./run.sh`, `token: …`)
+    in everything except code. Code means a known programming-language
+    interpreter (shebang or `--interpreter`: python, `uv run --script`,
+    pypy, node, ruby, …) or extension (`.py`, `.js`, `.rb`, …); there
+    `token=token,` is a keyword argument. Data files (`.env`, YAML,
+    config, `.txt`, `.json`, `.netrc`) and anything unrecognised (dash,
+    ksh, fish, no extension) are masked: deny-by-default;
   - `Authorization: Bearer …`, URL passwords, PEM and PGP private keys.
 
   Names that merely contain a secret word are left alone (`TOKEN_URL`,

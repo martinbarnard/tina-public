@@ -531,6 +531,30 @@ class SecondReview(AdhocCase):
             self.assertEqual(s.masked, 0, name)
             self.assertIn('token=token,', Path(s.path).read_text(), name)
 
+    def test_41b_unknown_shells_and_data_files_stay_masked(self):
+        # Deny-by-default: anything not recognised as code gets bare-value masking.
+        for name, body in (('a', '#!/bin/dash\nexport GH_TOKEN=abcd1234efgh\n'),
+                           ('b', '#!/bin/ksh\nDB_PASS=abcd1234efgh\n'),
+                           ('c', '#!/usr/bin/env fish\nset -x API_KEY abc\nAPI_KEY=abcd1234efgh\n'),
+                           ('d.txt', 'token: abcd1234efgh\n'),
+                           ('e.netrc', 'password=abcd1234efgh\n'),
+                           ('f', 'MYSQL_PWD=abcd1234efgh\n')):
+            s = tina.save_adhoc_script(self.script(name, body), f'plain {name}')
+            self.assertNotIn('abcd1234efgh', Path(s.path).read_text(), name)
+
+    def test_41c_third_review_minors(self):
+        # an explicit interpreter makes an extensionless file code
+        p = self.script('myscript', 'f(\n    token=token,\n)\nprint("ok")\n')
+        r = tina.invoke_adhoc_script(p, 'no ext', interpreter=PY)
+        self.assertIn('token=token,', Path(r.script.path).read_text())
+        # shell separators survive masking; long names are still names
+        s = tina.save_adhoc_script(self.script('a.sh', 'PASSWORD=secret123; ./run.sh\n'
+                                               'MY_APP_PROD_EU_WEST_DB_ADMIN_PASSWORD="abcd1234"\n'),
+                                   'separators')
+        stored = Path(s.path).read_text()
+        self.assertIn('PASSWORD=[REDACTED]; ./run.sh', stored)
+        self.assertNotIn('abcd1234', stored)
+
     def test_42_N2_a_strong_script_beats_a_weak_function(self):
         s = tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'nginx to json',
                                    keywords='nginx,log,parse,json')
@@ -577,6 +601,8 @@ class SecondReview(AdhocCase):
         conn.close()
         with self.assertRaises(tina.TINAError):
             tina.save_adhoc_script(self.script('a.py', 'pass\n'), 'old layout')
+        with self.assertRaises(tina.TINAError):   # reads refuse it too, cleanly
+            tina.find_adhoc_scripts('old layout')
 
     def test_47_N9_folded_skill_descriptions_are_indexed(self):
         skill = Path(os.environ['HOME']) / '.claude' / 'skills' / 'folded'

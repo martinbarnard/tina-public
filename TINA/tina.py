@@ -1509,23 +1509,35 @@ _MAX_TOOL_HITS = 3    # TINA functions / skills shown above scripts in find
 # A name is secret-shaped when its LAST component is a secret word:
 # GITHUB_TOKEN, db_pass, x-api-key, client_secret — not TOKEN_URL,
 # MAX_TOKENS, tokenizer_name or CREDENTIALS_FILE.
-_SECRET_NAME = (r'(?<![A-Za-z0-9_-])(?:[A-Za-z0-9]+[_-]){0,6}(?:token|secret|password|passwd|passphrase|pwd|pass'
+_SECRET_NAME = (r'(?<![A-Za-z0-9_-])(?:[A-Za-z0-9]+[_-]){0,12}(?:token|secret|password|passwd|passphrase|pwd|pass'
                 r'|api[_-]?key|credentials?|auth|authorization|(?:secret|private|access)[_-]?key)'
                 r'(?![A-Za-z0-9_])')
-_SHELL_LANGS = frozenset({'bash', 'sh', 'zsh'})
 _PLAIN_SUFFIXES = frozenset({'.env', '.yaml', '.yml', '.ini', '.conf', '.cfg', '.properties',
-                             '.toml'})
+                             '.toml', '.txt', '.md', '.json', '.sql', '.netrc', '.npmrc'})
+# Interpreters and extensions of programming languages, where `token=token,`
+# is code. Deny-by-default: anything NOT recognised here is treated as plain
+# (more masking), so an unknown shell or data format can never leak.
+_CODE_INTERPRETERS = frozenset({'python', 'pypy', 'uv', 'uvx', 'node', 'deno', 'bun', 'ts-node',
+                                'tsx', 'ruby', 'perl', 'php', 'lua', 'luajit', 'pwsh',
+                                'powershell', 'rscript', 'julia', 'java', 'kotlin', 'swift', 'go',
+                                'groovy', 'scala', 'elixir', 'erl', 'escript', 'tclsh', 'awk',
+                                'gawk'})
+_CODE_SUFFIXES = frozenset({'.py', '.pyw', '.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.rb',
+                            '.pl', '.pm', '.php', '.lua', '.ps1', '.psm1', '.r', '.jl', '.go',
+                            '.rs', '.java', '.kt', '.kts', '.swift', '.groovy', '.scala', '.exs',
+                            '.tcl', '.awk'})
 
 
 def _plain_format(path: Path, language: str) -> bool:
-    """Private. True for files where `NAME=value` / `name: value` lines are
-    data (shell, .env, YAML, config), not code. Anything run by another
-    interpreter (python, uv, pypy, node, …) is code."""
-    if language in _SHELL_LANGS:
-        return True
+    """Private. False only for code, where `NAME=value` lines are not data:
+    a known programming-language interpreter (shebang) or extension. Data
+    formats (.env, YAML, config, .netrc, …) are always plain; everything
+    unrecognised (dash, ksh, fish, busybox, unknown) is plain too."""
     if path.name.startswith('.env') or path.suffix.lower() in _PLAIN_SUFFIXES:
         return True
-    return language == 'unknown' and not path.suffix
+    if language.lower() in _CODE_INTERPRETERS or path.suffix.lower() in _CODE_SUFFIXES:
+        return False
+    return True
 
 
 _NOT_SECRETS = frozenset({'true', 'false', 'null', 'none', 'nil', 'yes', 'no', 'on', 'off',
@@ -1562,7 +1574,7 @@ _CONTENT_SECRET_PATTERNS = (
      False),
     # Shell / .env / YAML bare value: export GITHUB_TOKEN=abc, token: abc
     (re.compile(r'(?im)^(\s*(?:export\s+)?' + _SECRET_NAME + r'\s*[=:][ \t]*)'
-                r'([^\s"\'#()\[\]{}`]{4,})(?=\s|#|$)'),
+                r'([^\s"\'#()\[\]{}`;&|]{4,})(?=[\s#;&|]|$)'),
      lambda m: _keep_or_mask(m, 2, lambda m: f'{m.group(1)}{_REDACTED}'), True),
     # A literal credential after an auth scheme: "Authorization: Bearer abc…"
     (re.compile(r'(?i)\b((?:proxy-)?authorization\s*:\s*(?:bearer|basic|token)\s+)'
@@ -1702,6 +1714,9 @@ def _adhoc_db(write: bool = True, timeout: float | None = None):
             conn.row_factory = sqlite3.Row
             conn.execute(f'PRAGMA busy_timeout = {int(timeout * 1000)}')
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+            if 'scripts' in names and 'filename' not in {
+                    r[1] for r in conn.execute('PRAGMA table_info(scripts)')}:
+                raise TINAError(f'{db} has a pre-release layout; move it aside and retry')
             if 'scripts' not in names:
                 yield None, False
             else:
@@ -2037,11 +2052,17 @@ def _record_event(conn, has_fts, h, kind, intent, project, session, arguments=No
     _refresh_search(conn, has_fts, h)
 
 
-def _prepare_script(source: Path, text: str) -> tuple:
+def _prepare_script(source: Path, text: str,
+                    interpreter: str | Sequence[str] | None = None) -> tuple:
     """Private. Mask and content-address a script: (language, data, hash, n).
-    Done BEFORE the write transaction, so slow masking never holds the lock."""
+    Done BEFORE the write transaction, so slow masking never holds the lock.
+    An explicit interpreter names the language when the file itself cannot."""
     import hashlib
+    import shlex
     language = _language(source, text)
+    if language == 'unknown' and interpreter:
+        first = shlex.split(interpreter)[0] if isinstance(interpreter, str) else list(interpreter)[0]
+        language = re.sub(r'[\d.]+$', '', os.path.basename(first)) or 'unknown'
     masked_text, n_masked = _mask_secrets(text, _plain_format(source, language))
     data = masked_text.encode('utf-8', 'surrogateescape')
     return language, data, hashlib.sha256(data).hexdigest(), n_masked
@@ -2268,7 +2289,7 @@ def invoke_adhoc_script(script: str | os.PathLike, intent: str | None = None,
 
     stored: AdhocScript | None = None
     try:   # after the run, in one transaction: capture can no longer affect it
-        prepared = _prepare_script(run_file, text)   # masking stays outside the lock
+        prepared = _prepare_script(run_file, text, interpreter)   # masking stays outside the lock
         with _adhoc_db() as (conn, has_fts):
             known = h is not None and conn.execute(
                 'SELECT 1 FROM scripts WHERE hash = ?', (h,)).fetchone() is not None
